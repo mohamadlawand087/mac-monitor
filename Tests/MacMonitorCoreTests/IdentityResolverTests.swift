@@ -1,10 +1,12 @@
+import Foundation
 import Testing
 @testable import MacMonitorCore
 
 @Suite struct IdentityResolverTests {
     func resolver(_ sig: @escaping @Sendable (String) -> SignatureInfo,
-                  hash: @escaping @Sendable (String) -> String? = { _ in nil }) -> IdentityResolver {
-        IdentityResolver(signature: sig, fileHash: hash)
+                  hash: @escaping @Sendable (String) -> String? = { _ in nil },
+                  sealed: @escaping @Sendable (String) -> Bool = { _ in false }) -> IdentityResolver {
+        IdentityResolver(signature: sig, fileHash: hash, isSealedSystemFile: sealed)
     }
 
     @Test func developerIDKeyedBySignerNotPath() {
@@ -38,7 +40,8 @@ import Testing
     }
 
     @Test func systemScriptIsApple() {
-        let r = resolver { _ in SignatureInfo(category: .unsigned, teamID: nil, signingIdentifier: nil, signerName: nil) }
+        let r = resolver({ _ in SignatureInfo(category: .unsigned, teamID: nil, signingIdentifier: nil, signerName: nil) },
+                         sealed: { $0.hasPrefix("/usr/libexec/") })
         let i = r.resolve(path: "/bin/sh", arguments: ["sh", "/usr/libexec/foo.sh"])
         #expect(i.category == .apple)
     }
@@ -143,5 +146,79 @@ import Testing
     @Test func missingScriptStaysMissing() {
         let r = resolver { p in p == "/bin/sh" ? SignatureInfo(category: .apple, signingIdentifier: "sh") : SignatureInfo(category: .missing) }
         #expect(r.resolve(path: "/bin/sh", arguments: ["sh", "/usr/bin/nonexistent.sh"]).category == .missing)
+    }
+
+    static let sh = SignatureInfo(category: .apple, signingIdentifier: "com.apple.sh")
+
+    @Test func caseVariantPathNotApple() {
+        let r = resolver({ _ in Self.unsigned }, sealed: { _ in false })
+        #expect(r.resolve(path: "/bin/sh", arguments: ["sh", "/USR/bin/x.sh"]).category == .unsigned)
+    }
+
+    @Test func dataVolumePathNotApple() {
+        let r = resolver({ _ in Self.unsigned }, sealed: { _ in false })
+        #expect(r.resolve(path: "/bin/sh", arguments: ["sh", "/System/Volumes/Data/usr/bin/x.sh"]).category == .unsigned)
+    }
+
+    @Test func sealedSystemScriptIsApple() {
+        let r = resolver({ _ in Self.unsigned }, sealed: { $0 == "/usr/bin/x.sh" })
+        #expect(r.resolve(path: "/bin/sh", arguments: ["sh", "/usr/bin/x.sh"]).category == .apple)
+    }
+
+    @Test func attachedPythonInline() {
+        let r = resolver { _ in Self.sh }
+        let i = r.resolve(path: "/usr/bin/python3", arguments: ["python3", "-cprint(1)"])
+        #expect(i.scriptPath == nil)
+        #expect(i.key.hasPrefix("script:/usr/bin/python3:inline:"))
+        #expect(i.kind == .script)
+    }
+
+    @Test func attachedModule() {
+        let r = resolver { _ in Self.sh }
+        let i = r.resolve(path: "/usr/bin/python3", arguments: ["python3", "-mhttp.server"])
+        #expect(i.key == "script:/usr/bin/python3:module:http.server")
+    }
+
+    @Test func nodeEvalEquals() {
+        let r = resolver { _ in Self.sh }
+        let i = r.resolve(path: "/usr/local/bin/node", arguments: ["node", "--eval=1"])
+        #expect(i.key.hasPrefix("script:/usr/local/bin/node:inline:"))
+    }
+
+    @Test func nodePrint() {
+        let r = resolver { _ in Self.sh }
+        let i = r.resolve(path: "/usr/local/bin/node", arguments: ["node", "-p", "1"])
+        #expect(i.key.hasPrefix("script:/usr/local/bin/node:inline:"))
+    }
+
+    @Test func bashDashOThenC() {
+        let r = resolver { _ in Self.sh }
+        let i = r.resolve(path: "/bin/bash", arguments: ["bash", "-o", "pipefail", "-c", "cmd"])
+        #expect(i.scriptPath == nil)
+        #expect(i.key.hasPrefix("script:/bin/bash:inline:"))
+    }
+
+    @Test func unrecognisedOptionsFailClosed() {
+        let r = resolver { _ in Self.sh }
+        let i = r.resolve(path: "/usr/bin/python3", arguments: ["python3", "-q"])
+        #expect(i.kind == .script)
+        #expect(i.category == .unsigned)
+        #expect(i.scriptPath == nil)
+        #expect(i.key.hasPrefix("script:/usr/bin/python3:argv:"))
+    }
+
+    @Test func loginShellKeepsInterpreterIdentity() {
+        let r = resolver { _ in SignatureInfo(category: .apple, signingIdentifier: "com.apple.zsh") }
+        let i = r.resolve(path: "/bin/zsh", arguments: ["zsh", "-l"])
+        #expect(i.kind == .signed)
+        #expect(i.key == "signed:apple:com.apple.zsh")
+    }
+
+    @Test func defaultIsSealedSystemFileOnRealFilesystem() throws {
+        #expect(IdentityResolver.defaultIsSealedSystemFile("/bin/ls"))
+        let tmp = NSTemporaryDirectory() + "mm-\(UUID().uuidString)"
+        try "x".write(toFile: tmp, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(atPath: tmp) }
+        #expect(!IdentityResolver.defaultIsSealedSystemFile(tmp))
     }
 }

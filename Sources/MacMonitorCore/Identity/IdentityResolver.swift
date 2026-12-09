@@ -19,11 +19,25 @@ public struct SignatureInfo: Sendable, Equatable {
 public struct IdentityResolver: Sendable {
     private let signature: @Sendable (String) -> SignatureInfo
     private let fileHash: @Sendable (String) -> String?
+    private let isSealedSystemFile: @Sendable (String) -> Bool
 
     public init(signature: @escaping @Sendable (String) -> SignatureInfo,
-                fileHash: @escaping @Sendable (String) -> String?) {
+                fileHash: @escaping @Sendable (String) -> String?,
+                isSealedSystemFile: @escaping @Sendable (String) -> Bool = IdentityResolver.defaultIsSealedSystemFile) {
         self.signature = signature
         self.fileHash = fileHash
+        self.isSealedSystemFile = isSealedSystemFile
+    }
+
+    /// True when `path` lives on the sealed, read-only system volume mounted at "/".
+    /// /usr/local, /System/Volumes/Data and Homebrew all live on the writable Data volume.
+    @Sendable public static func defaultIsSealedSystemFile(_ path: String) -> Bool {
+        var st = statfs()
+        guard statfs(path, &st) == 0 else { return false }
+        let mnt = withUnsafePointer(to: &st.f_mntonname) {
+            $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+        }
+        return mnt == "/" && (st.f_flags & UInt32(MNT_RDONLY)) != 0
     }
 
     public static let interpreterNames: Set<String> = [
@@ -45,12 +59,6 @@ public struct IdentityResolver: Sendable {
         return "/" + comps[...idx].joined(separator: "/")
     }
 
-    private static func isSystemLocation(_ canonical: String) -> Bool {
-        guard canonical.hasPrefix("/") else { return false }
-        if canonical.hasPrefix("/usr/local/") { return false }
-        return ["/System/", "/bin/", "/sbin/", "/usr/", "/Library/Apple/"].contains { canonical.hasPrefix($0) }
-    }
-
     private static func canonicalize(_ path: String) -> String {
         guard path.hasPrefix("/") else { return path }
         let std = (path as NSString).standardizingPath
@@ -63,6 +71,7 @@ public struct IdentityResolver: Sendable {
 
     private static let shells: Set<String> = ["sh", "bash", "zsh", "dash", "ksh", "tcsh", "csh", "fish"]
     private static let eFlag: Set<String> = ["ruby", "perl", "node", "deno", "bun", "lua", "osascript"]
+    private static let shellValueOptions: Set<String> = ["-o", "-O", "+o", "+O", "--rcfile", "--init-file"]
     private static func valueOptions(_ base: String) -> Set<String> {
         if base.hasPrefix("python") { return ["-W", "-X", "-Q"] }
         switch base {
@@ -74,29 +83,51 @@ public struct IdentityResolver: Sendable {
         }
     }
 
-    private enum Invocation { case inline(String), module(String), script(String), none }
+    private enum Invocation { case inline(String, flag: String), module(String), script(String), failClosed, none }
+
+    /// Value of a flag given either attached (`-cCODE`) or separate (`-c CODE`).
+    private static func flagValue(_ t: String, flag: String, rest: [String], at i: Int) -> String? {
+        if t == flag { return i + 1 < rest.count ? rest[i + 1] : "" }
+        if t.hasPrefix(flag), !t.hasPrefix("--") { return String(t.dropFirst(flag.count)) }
+        return nil
+    }
 
     private static func parseInvocation(base: String, rest: [String]) -> Invocation {
-        let valueOpts = valueOptions(base)
+        let isShell = shells.contains(base)
+        let isPython = base.hasPrefix("python")
+        let valueOpts = isShell ? shellValueOptions : valueOptions(base)
         var i = 0
         while i < rest.count {
             let t = rest[i]
-            if !t.hasPrefix("-") || t == "-" { return .script(t) }
-            if shells.contains(base) {
-                if !t.hasPrefix("--"), t.dropFirst().contains("c") {
-                    return .inline(i + 1 < rest.count ? rest[i + 1] : "")
+            let isOption = (t.hasPrefix("-") || (isShell && t.hasPrefix("+"))) && t != "-"
+            if !isOption { return .script(t) }
+            if isShell {
+                if !valueOpts.contains(t), !t.hasPrefix("--"), !t.hasPrefix("+"), t.dropFirst().contains("c") {
+                    return .inline(i + 1 < rest.count ? rest[i + 1] : "", flag: "-c")
                 }
-            } else if base.hasPrefix("python") {
-                if t == "-c" { return .inline(i + 1 < rest.count ? rest[i + 1] : "") }
-                if t == "-m" { return i + 1 < rest.count ? .module(rest[i + 1]) : .none }
+            } else if isPython {
+                if let v = flagValue(t, flag: "-c", rest: rest, at: i) { return .inline(v, flag: "-c") }
+                if let v = flagValue(t, flag: "-m", rest: rest, at: i) { return .module(v) }
             } else if base == "php" {
-                if t == "-r" { return .inline(i + 1 < rest.count ? rest[i + 1] : "") }
-            } else if eFlag.contains(base), t == "-e" {
-                return .inline(i + 1 < rest.count ? rest[i + 1] : "")
+                if let v = flagValue(t, flag: "-r", rest: rest, at: i) { return .inline(v, flag: "-r") }
+            } else {
+                if eFlag.contains(base), let v = flagValue(t, flag: "-e", rest: rest, at: i) {
+                    return .inline(v, flag: "-e")
+                }
+                if base == "node" {
+                    if t == "--eval" || t == "--print" || t == "-p" {
+                        return .inline(i + 1 < rest.count ? rest[i + 1] : "", flag: "-e")
+                    }
+                    if t.hasPrefix("--eval=") { return .inline(String(t.dropFirst(7)), flag: "-e") }
+                    if t.hasPrefix("--print=") { return .inline(String(t.dropFirst(8)), flag: "-e") }
+                }
             }
             i += valueOpts.contains(t) ? 2 : 1
         }
-        return .none
+        // Only options, nothing recognised. Shells and REPLs keep the interpreter identity;
+        // other interpreters fail closed so unknown flags cannot launder a trusted identity.
+        if isShell || rest.isEmpty { return .none }
+        return .failClosed
     }
 
     public func resolve(path: String, arguments: [String]) -> Identity {
@@ -105,9 +136,9 @@ public struct IdentityResolver: Sendable {
         let sig = signature(path)
 
         if Self.isInterpreter(base) {
-            switch Self.parseInvocation(base: base, rest: Array(arguments.dropFirst())) {
-            case .inline(let command):
-                let flag = Self.shells.contains(base) ? "-c" : (base.hasPrefix("python") ? "-c" : (base == "php" ? "-r" : "-e"))
+            let rest = Array(arguments.dropFirst())
+            switch Self.parseInvocation(base: base, rest: rest) {
+            case .inline(let command, let flag):
                 return Identity(
                     key: "script:" + path + ":inline:" + Self.sha256(command),
                     kind: .script,
@@ -115,10 +146,17 @@ public struct IdentityResolver: Sendable {
                     path: path, scriptPath: nil, category: sig.category,
                     teamID: sig.teamID, signer: sig.signerName, appBundlePath: bundle)
             case .module(let mod):
+                // Residual risk accepted: no cwd/PYTHONPATH available, so a shadowing module shares this key.
                 return Identity(
                     key: "script:" + path + ":module:" + mod, kind: .script,
                     displayName: "\(base) -m \(mod)", path: path, scriptPath: nil,
                     category: .unsigned, appBundlePath: bundle)
+            case .failClosed:
+                return Identity(
+                    key: "script:" + path + ":argv:" + Self.sha256(rest.joined(separator: "\u{0}")),
+                    kind: .script,
+                    displayName: "\(base) \(rest.joined(separator: " ").prefix(60))",
+                    path: path, scriptPath: nil, category: .unsigned, appBundlePath: bundle)
             case .script(let raw):
                 let script = Self.canonicalize(raw)
                 let ssig = signature(script)
@@ -126,7 +164,7 @@ public struct IdentityResolver: Sendable {
                 if ssig.category.isTrustedSigner || ssig.category == .invalid || ssig.category == .missing {
                     category = ssig.category
                 } else {
-                    category = Self.isSystemLocation(script) ? .apple : .unsigned
+                    category = isSealedSystemFile(script) ? .apple : .unsigned
                 }
                 var key = "script:" + path + ":" + script
                 if let h = fileHash(script) { key += ":" + h }
