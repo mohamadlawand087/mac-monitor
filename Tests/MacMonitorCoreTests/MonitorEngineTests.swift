@@ -31,7 +31,28 @@ private final class FakeProcessSource: ProcessSource, @unchecked Sendable {
     }
     func energy(pid: Int32) -> EnergyReading? { readings.get()[pid] ?? nil }
     func startTime(pid: Int32) -> UInt64? { paths.get()[pid] == nil ? nil : (starts.get()[pid] ?? 1) }
+    func parentPID(pid: Int32) -> Int32? { paths.get()[pid] == nil ? nil : 1 }
     func topPower() -> [Int32: Double] { topCalls.mutate { $0 += 1 }; return topPowerTable.get() }
+}
+
+/// Records every capture; returns `result` with the given capture time.
+private final class FakeProvenance: ProvenanceSource, @unchecked Sendable {
+    let calls = Locked<[(path: String, pid: Int32?)]>([])
+    let result = Locked(CapturedProvenance(capturedAt: Date(timeIntervalSince1970: 0), parentChain: [], quarantine: nil,
+                                           whereFroms: [], hasProvenanceXattr: false, homebrew: nil, fileCreated: nil,
+                                           fileModified: nil, onSealedSystemVolume: false, appStore: false))
+    let onDemandCalls = Locked(0)
+
+    func capture(path: String, pid: Int32?, now: Date) -> CapturedProvenance {
+        calls.mutate { $0.append((path, pid)) }
+        var r = result.get()
+        r.capturedAt = now
+        return r
+    }
+    func onDemand(path: String) -> OnDemandProvenance {
+        onDemandCalls.mutate { $0 += 1 }
+        return OnDemandProvenance(packageReceipt: nil, notarized: nil, bundleID: nil, bundleVersion: nil)
+    }
 }
 
 private actor RecordingSink: AlertSink {
@@ -62,6 +83,7 @@ private struct Harness {
     let procs = FakeProcessSource()
     let categories = Locked<[String: SignatureCategory]>([:])
     let sink = RecordingSink()
+    let provenance = FakeProvenance()
     let now = Locked(Date(timeIntervalSince1970: 1_800_000_000))
     let engine: MonitorEngine
 
@@ -81,7 +103,7 @@ private struct Harness {
             rules: AlertRules(devFolders: DevFolderMatcher(projectRoots: [], home: home)),
             sink: sink, clock: { clock.get() }, onBattery: { false },
             appDirectories: [root + "Applications", home + "/Applications"],
-            binDirectories: [dir + "/bin"])
+            binDirectories: [dir + "/bin"], provenance: provenance)
     }
 
     func advance(_ s: TimeInterval) { now.mutate { $0 = $0.addingTimeInterval(s) } }
@@ -394,5 +416,64 @@ private func reading(_ pid: Int32, _ billed: UInt64) -> EnergyReading {
         h.procs.add(81, devTool2)
         await h.engine.execTick()
         #expect(await h.sink.delivered.count == 1)
+    }
+
+    @Test func newIdentityCapturesProvenanceOnce() async throws {
+        let h = try Harness()
+        h.procs.add(10, "/opt/a")
+        await h.engine.runBaseline()
+        #expect(h.provenance.calls.get().map(\.path) == ["/opt/a"])
+        #expect(h.provenance.calls.get().first?.pid == 10)
+
+        await h.engine.execTick()  // already known: no capture
+        #expect(h.provenance.calls.get().count == 1)
+
+        h.procs.add(20, "/opt/b")
+        h.procs.add(21, "/opt/b")  // second process, same identity
+        await h.engine.execTick()
+        await h.engine.execTick()
+        let calls = h.provenance.calls.get()
+        #expect(calls.count == 2)
+        #expect(calls.last?.path == "/opt/b")
+
+        let id = try h.count("SELECT id FROM identities WHERE path = '/opt/b'")
+        #expect(try h.store.provenance(identityID: id)?.capturedAt == h.now.get())
+        #expect(try h.count("SELECT COUNT(*) FROM provenance") == 2)
+        #expect(h.provenance.onDemandCalls.get() == 0)
+    }
+
+    @Test func startupProgramWithoutPidCapturesWithNilPid() async throws {
+        let h = try Harness()
+        await h.engine.runBaseline()
+        try h.writePlist("com.y.plist", program: "/usr/local/bin/y")
+        await h.engine.persistenceTick()
+        let calls = h.provenance.calls.get()
+        #expect(calls.count == 1)
+        #expect(calls.first?.path == "/usr/local/bin/y" && calls.first?.pid == nil)
+    }
+
+    @Test func flagDetailIncludesOriginLine() async throws {
+        let h = try Harness()
+        await h.engine.runBaseline()
+        h.provenance.result.mutate {
+            $0.parentChain = [ParentLink(pid: 3, path: "/bin/zsh", name: "zsh"), ParentLink(pid: 2, path: nil, name: "Terminal")]
+        }
+        h.procs.add(20, "/tmp/evil")
+        h.categories.set(["/tmp/evil": .unsigned])
+        await h.engine.execTick()
+
+        let d = try #require(await h.sink.delivered.first)
+        #expect(d.detail.hasSuffix("\nStarted by Terminal → zsh"))
+        #expect(try h.store.flags(includeReviewed: true).first?.detail == d.detail)
+    }
+
+    @Test func flagDetailWithoutOriginIsUnchanged() async throws {
+        let h = try Harness()
+        await h.engine.runBaseline()
+        h.procs.add(20, "/tmp/evil")
+        h.categories.set(["/tmp/evil": .unsigned])
+        await h.engine.execTick()
+        let d = try #require(await h.sink.delivered.first)
+        #expect(d.detail.split(separator: "\n", omittingEmptySubsequences: false).count == 2)
     }
 }

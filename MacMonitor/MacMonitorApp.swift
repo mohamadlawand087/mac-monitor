@@ -21,11 +21,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let inspector = SecStaticCodeInspector()
             let resolver = IdentityResolver(signature: { inspector.inspect(path: $0) },
                                             fileHash: { SecStaticCodeInspector.sha256(ofFileAt: $0) })
+            let processes = LibprocProcessSource()
             let engine = MonitorEngine(
-                store: store, processes: LibprocProcessSource(), resolver: resolver,
+                store: store, processes: processes, resolver: resolver,
                 scanner: PersistenceScanner(home: NSHomeDirectory()),
                 rules: AlertRules(devFolders: DevFolderMatcher(projectRoots: [], home: NSHomeDirectory())),
-                sink: notifier)
+                sink: notifier, provenance: ProvenanceInspector(processes: processes))
             model = AppModel(store: store, engine: engine, notifier: notifier)
             notifier.model = model
         } catch {

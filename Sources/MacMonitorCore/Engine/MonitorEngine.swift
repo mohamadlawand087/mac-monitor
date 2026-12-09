@@ -22,6 +22,7 @@ public actor MonitorEngine {
     private let onBattery: @Sendable () -> Bool
     private let appDirectories: [String]
     private let binDirectories: [String]
+    private let provenance: any ProvenanceSource
 
     private var baselineComplete: Bool
     private var pidIdentity: [Int32: Int64] = [:]
@@ -41,7 +42,8 @@ public actor MonitorEngine {
                 rules: AlertRules, sink: any AlertSink, clock: @escaping @Sendable () -> Date = Date.init,
                 onBattery: @escaping @Sendable () -> Bool = PowerSource.isOnBattery,
                 appDirectories: [String] = ["/Applications", NSHomeDirectory() + "/Applications"],
-                binDirectories: [String] = ["/opt/homebrew/bin", "/usr/local/bin"]) {
+                binDirectories: [String] = ["/opt/homebrew/bin", "/usr/local/bin"],
+                provenance: any ProvenanceSource) {
         self.store = store
         self.processes = processes
         self.resolver = resolver
@@ -52,6 +54,7 @@ public actor MonitorEngine {
         self.onBattery = onBattery
         self.appDirectories = appDirectories
         self.binDirectories = binDirectories
+        self.provenance = provenance
         self.baselineComplete = (try? store.setting("baselineComplete")) == "1"
     }
 
@@ -155,7 +158,9 @@ public actor MonitorEngine {
             do {
                 let rec = try trackProcess(pid: pid, path: path, at: now, baseline: false)
                 guard let d = rules.evaluate(process: rec, baselineComplete: baselineComplete) else { continue }
-                if let flag = try store.addFlag(reason: d.reason, title: d.title, detail: d.detail,
+                var detail = d.detail
+                if let origin = originLine(identityID: rec.id, at: now) { detail += "\n" + origin }
+                if let flag = try store.addFlag(reason: d.reason, title: d.title, detail: detail,
                                                 identityID: rec.id, startupID: nil, dedupKey: nil, at: now) {
                     pending.append(flag)
                 }
@@ -352,7 +357,8 @@ public actor MonitorEngine {
     private func trackProcess(pid: Int32, path: String, at now: Date, baseline: Bool) throws -> IdentityRecord {
         let start = processes.startTime(pid: pid)
         let rawArgs = processes.arguments(pid: pid)
-        let rec = try upsert(resolver.resolve(path: path, arguments: rawArgs ?? [path]), at: now, baseline: baseline)
+        let rec = try upsert(resolver.resolve(path: path, arguments: rawArgs ?? [path]), at: now, baseline: baseline,
+                             pid: pid)
         pidIdentity[pid] = rec.id
         pidPath[pid] = path
         pidStart[pid] = start
@@ -361,13 +367,35 @@ public actor MonitorEngine {
     }
 
     /// Upserts an identity; during the baseline an identity that already existed is also marked known.
-    private func upsert(_ identity: Identity, at now: Date, baseline: Bool) throws -> IdentityRecord {
+    /// A newly seen identity gets its provenance captured, synchronously, before anything else can run.
+    private func upsert(_ identity: Identity, at now: Date, baseline: Bool, pid: Int32? = nil) throws -> IdentityRecord {
         var rec = try store.upsertIdentity(identity, seenAt: now, baseline: baseline)
+        if rec.isNew { captureProvenance(of: rec, pid: pid, at: now) }
         if baseline && !rec.known {
             try store.markKnown(identityID: rec.id)
             rec.known = true
         }
         return rec
+    }
+
+    /// Captures from the script for script identities, otherwise the executable. A failed save is
+    /// logged, not thrown: losing provenance must not stop the identity from being tracked or flagged.
+    private func captureProvenance(of rec: IdentityRecord, pid: Int32?, at now: Date) {
+        let captured = provenance.capture(path: rec.identity.scriptPath ?? rec.identity.path, pid: pid, now: now)
+        do {
+            try store.saveProvenance(identityID: rec.id, captured)
+        } catch {
+            log.error("saveProvenance \(rec.id): \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    private func originLine(identityID: Int64, at now: Date) -> String? {
+        do {
+            return try store.provenance(identityID: identityID).flatMap { OriginSummary.line($0, now: now) }
+        } catch {
+            log.error("provenance \(identityID): \(String(describing: error), privacy: .public)")
+            return nil
+        }
     }
 
     /// The identity of a startup item's program, when the program is an absolute path.

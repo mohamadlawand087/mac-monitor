@@ -99,7 +99,22 @@ public final class Store: @unchecked Sendable {
 
     private static func migrate(_ db: SQLiteDB) throws {
         let version = try db.queryOne("PRAGMA user_version") { $0.int(0) } ?? 0
-        guard version < 1 else { return }
+        if version < 1 { try createVersion1(db) }
+        if version < 2 {
+            try db.transaction {
+                try db.exec("""
+                CREATE TABLE IF NOT EXISTS provenance (
+                  identity_id INTEGER PRIMARY KEY,
+                  json TEXT NOT NULL,
+                  captured_at REAL NOT NULL
+                );
+                PRAGMA user_version = 2;
+                """)
+            }
+        }
+    }
+
+    private static func createVersion1(_ db: SQLiteDB) throws {
         try db.transaction {
             try db.exec("""
             CREATE TABLE identities (
@@ -225,6 +240,14 @@ public final class Store: @unchecked Sendable {
                     throw StoreError(code: SQLITE_NOTFOUND, message: "identity vanished", context: "upsertIdentity")
                 }
                 return rec
+            }
+        }
+    }
+
+    public func identity(id: Int64) throws -> IdentityRecord? {
+        try locked { db in
+            try db.queryOne("SELECT \(Store.identityCols) FROM identities WHERE id = ?", [.int(id)]) {
+                try Store.identityRecord($0)
             }
         }
     }
@@ -365,18 +388,52 @@ public final class Store: @unchecked Sendable {
         }
     }
 
+    private static func startupRecord(_ r: SQLRow) throws -> StartupItemRecord {
+        let args = try JSONDecoder().decode([String].self, from: Data(r.text(4).utf8))
+        let item = StartupItem(plistPath: r.text(1), label: r.optText(2), program: r.optText(3),
+                               arguments: args, runAtLoad: r.bool(5), keepAlive: r.bool(6),
+                               contentHash: r.text(7))
+        return StartupItemRecord(id: r.int(0), item: item, identityID: r.optInt(8), firstSeen: r.date(9),
+                                 changedAt: r.optDate(10), removedAt: r.optDate(11),
+                                 known: r.bool(12), baseline: r.bool(13))
+    }
+
     public func startupItems() throws -> [StartupItemRecord] {
         try locked { db in
-            try db.query("SELECT \(Store.startupCols) FROM startup_items ORDER BY id") { r in
-                let args = try JSONDecoder().decode([String].self, from: Data(r.text(4).utf8))
-                let item = StartupItem(plistPath: r.text(1), label: r.optText(2), program: r.optText(3),
-                                       arguments: args, runAtLoad: r.bool(5), keepAlive: r.bool(6),
-                                       contentHash: r.text(7))
-                return StartupItemRecord(id: r.int(0), item: item, identityID: r.optInt(8), firstSeen: r.date(9),
-                                         changedAt: r.optDate(10), removedAt: r.optDate(11),
-                                         known: r.bool(12), baseline: r.bool(13))
-            }
+            try db.query("SELECT \(Store.startupCols) FROM startup_items ORDER BY id", [], Store.startupRecord)
         }
+    }
+
+    /// Startup items whose program resolved to this identity.
+    public func startupItems(forIdentityID identityID: Int64) throws -> [StartupItemRecord] {
+        try locked { db in
+            try db.query("SELECT \(Store.startupCols) FROM startup_items WHERE identity_id = ? ORDER BY id",
+                         [.int(identityID)], Store.startupRecord)
+        }
+    }
+
+    // MARK: Provenance
+
+    /// Stores what was captured at first sight. The first capture wins; later saves are ignored.
+    public func saveProvenance(identityID: Int64, _ p: CapturedProvenance) throws {
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .secondsSince1970
+        enc.outputFormatting = .sortedKeys
+        let json = String(decoding: try enc.encode(p), as: UTF8.self)
+        try locked {
+            try $0.run("INSERT OR IGNORE INTO provenance (identity_id, json, captured_at) VALUES (?, ?, ?)",
+                       [.int(identityID), .text(json), .date(p.capturedAt)])
+        }
+    }
+
+    /// The stored capture, or nil when none exists or it no longer decodes.
+    public func provenance(identityID: Int64) throws -> CapturedProvenance? {
+        guard let json = try locked({
+            try $0.queryOne("SELECT json FROM provenance WHERE identity_id = ?", [.int(identityID)]) { $0.text(0) }
+        }) else { return nil }
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .secondsSince1970
+        return try? dec.decode(CapturedProvenance.self, from: Data(json.utf8))
     }
 
     // MARK: Flags

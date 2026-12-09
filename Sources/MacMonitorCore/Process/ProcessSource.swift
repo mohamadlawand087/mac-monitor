@@ -8,6 +8,8 @@ public protocol ProcessSource: Sendable {
     func energy(pid: Int32) -> EnergyReading?
     /// Process start time in microseconds since 1970, or nil when the pid is gone or unreadable.
     func startTime(pid: Int32) -> UInt64?
+    /// Parent pid, or nil when the pid is gone or unreadable.
+    func parentPID(pid: Int32) -> Int32?
     func topPower() -> [Int32: Double]
 }
 
@@ -70,6 +72,13 @@ public struct LibprocProcessSource: ProcessSource {
         return info.pbi_start_tvsec &* 1_000_000 &+ info.pbi_start_tvusec
     }
 
+    public func parentPID(pid: Int32) -> Int32? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard pid >= 0, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return Int32(bitPattern: info.pbi_ppid)
+    }
+
     /// Costs ~2 s of CPU; call only for pids whose rusage read failed.
     public func topPower() -> [Int32: Double] {
         let p = Process()
@@ -98,7 +107,7 @@ public struct LibprocProcessSource: ProcessSource {
     }
 }
 
-private final class TimeoutFlag: @unchecked Sendable {
+final class TimeoutFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var flag = false
     func set() { lock.lock(); flag = true; lock.unlock() }

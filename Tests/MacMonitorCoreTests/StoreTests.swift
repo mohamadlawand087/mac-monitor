@@ -141,3 +141,62 @@ private func startup(_ path: String, hash: String) -> StartupItem {
     let s2 = try Store(url: url)
     #expect(try s2.setting("k") == "v")
 }
+
+// MARK: Provenance
+
+private func prov(_ t: TimeInterval, agent: String) -> CapturedProvenance {
+    CapturedProvenance(capturedAt: Date(timeIntervalSince1970: t), parentChain: [ParentLink(pid: 1, path: nil, name: "launchd")],
+                       quarantine: QuarantineInfo(agent: agent, date: Date(timeIntervalSince1970: t - 60), eventID: nil,
+                                                  dataURL: nil, originURL: nil),
+                       whereFroms: ["https://example.com"], hasProvenanceXattr: true, homebrew: nil,
+                       fileCreated: Date(timeIntervalSince1970: 5), fileModified: nil,
+                       onSealedSystemVolume: false, appStore: false)
+}
+
+@Test func provenanceFirstCaptureWins() throws {
+    let s = try Store(url: tempURL())
+    let a = try s.upsertIdentity(ident("a"), seenAt: Date(), baseline: false)
+    #expect(try s.provenance(identityID: a.id) == nil)
+    try s.saveProvenance(identityID: a.id, prov(1_700_000_000, agent: "first"))
+    try s.saveProvenance(identityID: a.id, prov(1_700_000_100, agent: "second"))
+    #expect(try s.provenance(identityID: a.id) == prov(1_700_000_000, agent: "first"))
+}
+
+@Test func provenanceDecodeFailureIsNil() throws {
+    let url = tempURL()
+    let s = try Store(url: url)
+    try SQLiteDB(path: url.path).exec("INSERT INTO provenance (identity_id, json, captured_at) VALUES (7, 'not json', 0)")
+    #expect(try s.provenance(identityID: 7) == nil)
+}
+
+@Test func version1DatabaseGainsProvenanceTable() throws {
+    let url = tempURL()
+    _ = try Store(url: url)
+    let raw = try SQLiteDB(path: url.path)
+    try raw.exec("DROP TABLE provenance; PRAGMA user_version = 1;")
+    let s = try Store(url: url)
+    try s.saveProvenance(identityID: 1, prov(1, agent: "x"))
+    #expect(try s.provenance(identityID: 1)?.quarantine?.agent == "x")
+    #expect(try SQLiteDB(path: url.path).queryOne("PRAGMA user_version") { $0.int(0) } == 2)
+}
+
+@Test func identityByID() throws {
+    let s = try Store(url: tempURL())
+    let a = try s.upsertIdentity(ident("a", app: "/Applications/A.app"), seenAt: Date(timeIntervalSince1970: 9), baseline: false)
+    let got = try #require(try s.identity(id: a.id))
+    #expect(got.identity == a.identity && got.firstSeen == a.firstSeen && !got.isNew)
+    #expect(try s.identity(id: 999) == nil)
+}
+
+@Test func startupItemsForIdentity() throws {
+    let s = try Store(url: tempURL())
+    let a = try s.upsertIdentity(ident("a"), seenAt: Date(), baseline: false)
+    let b = try s.upsertIdentity(ident("b"), seenAt: Date(), baseline: false)
+    _ = try s.upsertStartupItem(startup("/p1", hash: "1"), identityID: a.id, seenAt: Date(), baseline: false)
+    _ = try s.upsertStartupItem(startup("/p2", hash: "2"), identityID: b.id, seenAt: Date(), baseline: false)
+    _ = try s.upsertStartupItem(startup("/p3", hash: "3"), identityID: a.id, seenAt: Date(), baseline: false)
+    _ = try s.upsertStartupItem(startup("/p4", hash: "4"), identityID: nil, seenAt: Date(), baseline: false)
+    #expect(try s.startupItems(forIdentityID: a.id).map(\.item.plistPath) == ["/p1", "/p3"])
+    #expect(try s.startupItems(forIdentityID: b.id).map(\.item.plistPath) == ["/p2"])
+    #expect(try s.startupItems(forIdentityID: 999).isEmpty)
+}

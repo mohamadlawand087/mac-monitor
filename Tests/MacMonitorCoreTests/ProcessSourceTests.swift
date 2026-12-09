@@ -66,3 +66,8 @@ struct ProcessSourceTests {
         _ = PowerSource.isOnBattery()
     }
 }
+
+@Test func parentPIDOfSelfIsGetppid() {
+    #expect(LibprocProcessSource().parentPID(pid: getpid()) == getppid())
+    #expect(LibprocProcessSource().parentPID(pid: -5) == nil)
+}
