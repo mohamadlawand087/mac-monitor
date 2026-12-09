@@ -45,10 +45,58 @@ public struct IdentityResolver: Sendable {
         return "/" + comps[...idx].joined(separator: "/")
     }
 
-    private static let systemPrefixes = ["/System/", "/usr/", "/bin/", "/sbin/", "/Library/Apple/"]
+    private static func isSystemLocation(_ canonical: String) -> Bool {
+        guard canonical.hasPrefix("/") else { return false }
+        if canonical.hasPrefix("/usr/local/") { return false }
+        return ["/System/", "/bin/", "/sbin/", "/usr/", "/Library/Apple/"].contains { canonical.hasPrefix($0) }
+    }
+
+    private static func canonicalize(_ path: String) -> String {
+        guard path.hasPrefix("/") else { return path }
+        let std = (path as NSString).standardizingPath
+        return URL(fileURLWithPath: std).resolvingSymlinksInPath().path
+    }
 
     private static func sha256(_ s: String) -> String {
         SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static let shells: Set<String> = ["sh", "bash", "zsh", "dash", "ksh", "tcsh", "csh", "fish"]
+    private static let eFlag: Set<String> = ["ruby", "perl", "node", "deno", "bun", "lua", "osascript"]
+    private static func valueOptions(_ base: String) -> Set<String> {
+        if base.hasPrefix("python") { return ["-W", "-X", "-Q"] }
+        switch base {
+        case "ruby": return ["-I", "-r", "-C"]
+        case "perl": return ["-I", "-M", "-m"]
+        case "node": return ["-r", "--require", "--import"]
+        case "osascript": return ["-l"]
+        default: return []
+        }
+    }
+
+    private enum Invocation { case inline(String), module(String), script(String), none }
+
+    private static func parseInvocation(base: String, rest: [String]) -> Invocation {
+        let valueOpts = valueOptions(base)
+        var i = 0
+        while i < rest.count {
+            let t = rest[i]
+            if !t.hasPrefix("-") || t == "-" { return .script(t) }
+            if shells.contains(base) {
+                if !t.hasPrefix("--"), t.dropFirst().contains("c") {
+                    return .inline(i + 1 < rest.count ? rest[i + 1] : "")
+                }
+            } else if base.hasPrefix("python") {
+                if t == "-c" { return .inline(i + 1 < rest.count ? rest[i + 1] : "") }
+                if t == "-m" { return i + 1 < rest.count ? .module(rest[i + 1]) : .none }
+            } else if base == "php" {
+                if t == "-r" { return .inline(i + 1 < rest.count ? rest[i + 1] : "") }
+            } else if eFlag.contains(base), t == "-e" {
+                return .inline(i + 1 < rest.count ? rest[i + 1] : "")
+            }
+            i += valueOpts.contains(t) ? 2 : 1
+        }
+        return .none
     }
 
     public func resolve(path: String, arguments: [String]) -> Identity {
@@ -57,31 +105,38 @@ public struct IdentityResolver: Sendable {
         let sig = signature(path)
 
         if Self.isInterpreter(base) {
-            let rest = Array(arguments.dropFirst())
-            if let ci = rest.firstIndex(where: { $0 == "-c" || $0 == "-e" }) {
-                let command = ci + 1 < rest.count ? rest[ci + 1] : ""
+            switch Self.parseInvocation(base: base, rest: Array(arguments.dropFirst())) {
+            case .inline(let command):
+                let flag = Self.shells.contains(base) ? "-c" : (base.hasPrefix("python") ? "-c" : (base == "php" ? "-r" : "-e"))
                 return Identity(
                     key: "script:" + path + ":inline:" + Self.sha256(command),
                     kind: .script,
-                    displayName: "\(base) -c \(command.prefix(60))",
+                    displayName: "\(base) \(flag) \(command.prefix(60))",
                     path: path, scriptPath: nil, category: sig.category,
                     teamID: sig.teamID, signer: sig.signerName, appBundlePath: bundle)
-            }
-            if let script = rest.first(where: { !$0.hasPrefix("-") }) {
+            case .module(let mod):
+                return Identity(
+                    key: "script:" + path + ":module:" + mod, kind: .script,
+                    displayName: "\(base) -m \(mod)", path: path, scriptPath: nil,
+                    category: .unsigned, appBundlePath: bundle)
+            case .script(let raw):
+                let script = Self.canonicalize(raw)
                 let ssig = signature(script)
                 let category: SignatureCategory
-                switch ssig.category {
-                case .unsigned, .missing, .invalid:
-                    category = Self.systemPrefixes.contains(where: { script.hasPrefix($0) }) ? .apple : .unsigned
-                default:
+                if ssig.category.isTrustedSigner || ssig.category == .invalid {
                     category = ssig.category
+                } else {
+                    category = Self.isSystemLocation(script) ? .apple : .unsigned
                 }
+                var key = "script:" + path + ":" + script
+                if let h = fileHash(script) { key += ":" + h }
                 return Identity(
-                    key: "script:" + path + ":" + script,
-                    kind: .script,
+                    key: key, kind: .script,
                     displayName: "\(base) \((script as NSString).lastPathComponent)",
                     path: path, scriptPath: script, category: category,
                     teamID: ssig.teamID, signer: ssig.signerName, appBundlePath: bundle)
+            case .none:
+                break
             }
         }
 

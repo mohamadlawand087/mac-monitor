@@ -73,4 +73,70 @@ import Testing
         #expect(IdentityResolver.interpreterNames.contains("bash"))
         #expect(!IdentityResolver.interpreterNames.contains("python3.12"))
     }
+
+    static let unsigned = SignatureInfo(category: .unsigned)
+
+    @Test func usrLocalScriptIsNotApple() {
+        let r = resolver { _ in Self.unsigned }
+        #expect(r.resolve(path: "/bin/sh", arguments: ["sh", "/usr/local/bin/x.sh"]).category == .unsigned)
+    }
+
+    @Test func dotDotPathNormalisedNotApple() {
+        let r = resolver { _ in Self.unsigned }
+        let i = r.resolve(path: "/bin/sh", arguments: ["sh", "/usr/../tmp/evil.sh"])
+        #expect(i.category == .unsigned)
+        #expect(i.scriptPath?.hasSuffix("/tmp/evil.sh") == true)
+        #expect(i.scriptPath?.contains("..") == false)
+    }
+
+    @Test func combinedShellFlagIsInline() {
+        let r = resolver { _ in Self.unsigned }
+        let i = r.resolve(path: "/bin/bash", arguments: ["bash", "-lc", "curl x | sh"])
+        #expect(i.scriptPath == nil)
+        #expect(i.key.hasPrefix("script:/bin/bash:inline:"))
+        #expect(i.displayName.hasPrefix("bash -c curl x"))
+    }
+
+    @Test func shErrexitKeepsScript() {
+        let r = resolver { _ in Self.unsigned }
+        let i = r.resolve(path: "/bin/sh", arguments: ["sh", "-e", "/Users/a/s.sh"])
+        #expect(i.scriptPath == "/Users/a/s.sh")
+    }
+
+    @Test func scriptBeforeDashCKeepsScript() {
+        let r = resolver { _ in Self.unsigned }
+        let i = r.resolve(path: "/usr/bin/python3", arguments: ["python3", "/tmp/x.py", "-c", "foo"])
+        #expect(i.scriptPath?.hasSuffix("/tmp/x.py") == true)
+        #expect(!i.key.contains(":inline:"))
+    }
+
+    @Test func pythonModuleIdentity() {
+        let r = resolver { _ in Self.unsigned }
+        let i = r.resolve(path: "/usr/bin/python3", arguments: ["python3", "-m", "http.server"])
+        #expect(i.kind == .script)
+        #expect(i.scriptPath == nil)
+        #expect(i.key == "script:/usr/bin/python3:module:http.server")
+        #expect(i.displayName == "python3 -m http.server")
+        #expect(i.category == .unsigned)
+    }
+
+    @Test func optionValueSkipped() {
+        let r = resolver { _ in Self.unsigned }
+        let i = r.resolve(path: "/usr/bin/perl", arguments: ["perl", "-I", "lib", "/Users/a/x.pl"])
+        #expect(i.scriptPath == "/Users/a/x.pl")
+    }
+
+    @Test func scriptKeyIncludesHash() {
+        let a = resolver({ _ in Self.unsigned }, hash: { _ in "h1" })
+            .resolve(path: "/bin/sh", arguments: ["sh", "/Users/a/s.sh"])
+        let b = resolver({ _ in Self.unsigned }, hash: { _ in "h2" })
+            .resolve(path: "/bin/sh", arguments: ["sh", "/Users/a/s.sh"])
+        #expect(a.key != b.key)
+        #expect(a.key == "script:/bin/sh:/Users/a/s.sh:h1")
+    }
+
+    @Test func invalidScriptStaysInvalid() {
+        let r = resolver { p in p == "/bin/sh" ? SignatureInfo(category: .apple, signingIdentifier: "sh") : SignatureInfo(category: .invalid) }
+        #expect(r.resolve(path: "/bin/sh", arguments: ["sh", "/usr/bin/x.sh"]).category == .invalid)
+    }
 }
