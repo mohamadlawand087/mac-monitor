@@ -10,34 +10,35 @@ import Foundation
         return (try Store(url: URL(fileURLWithPath: dir + "/db/monitor.sqlite")), home)
     }
 
-    private func roots(_ store: Store) throws -> [String]? {
-        try store.setting("projectRoots").map { try JSONDecoder().decode([String].self, from: Data($0.utf8)) }
-    }
-
-    @Test func seedsExistingSuggestionsWhenNeverSet() throws {
+    @Test func suggestsExistingFoldersWhileUnsetAndWritesNothing() throws {
         let (store, home) = try makeStore()
         try FileManager.default.createDirectory(atPath: home + "/Developer", withIntermediateDirectories: true)
         try FileManager.default.createDirectory(atPath: home + "/Desktop/work", withIntermediateDirectories: true)
-        #expect(try ProjectRoots.seedIfUnset(store: store, home: home))
-        #expect(try roots(store) == [home + "/Developer", home + "/Desktop/work"])
+        #expect(try ProjectRoots.onboardingSuggestions(store: store, home: home)
+                == [home + "/Developer", home + "/Desktop/work"])
+        #expect(try store.setting("projectRoots") == nil)
     }
 
-    @Test func seedsEmptyListWhenNoSuggestionExists() throws {
+    @Test func noSuggestionsWhenNoFolderExists() throws {
         let (store, home) = try makeStore()
-        #expect(try ProjectRoots.seedIfUnset(store: store, home: home))
-        #expect(try roots(store) == [])
-        // A second launch finds the setting and leaves it alone, even after a folder appears.
-        try FileManager.default.createDirectory(atPath: home + "/Projects", withIntermediateDirectories: true)
-        #expect(try !ProjectRoots.seedIfUnset(store: store, home: home))
-        #expect(try roots(store) == [])
+        #expect(try ProjectRoots.onboardingSuggestions(store: store, home: home) == [])
+        #expect(try store.setting("projectRoots") == nil)
     }
 
-    @Test func neverOverwritesExplicitValue() throws {
+    @Test func noSuggestionsOnceSetEvenToEmpty() throws {
         let (store, home) = try makeStore()
         try FileManager.default.createDirectory(atPath: home + "/Developer", withIntermediateDirectories: true)
+        try store.setSetting("projectRoots", "[]")
+        #expect(try ProjectRoots.onboardingSuggestions(store: store, home: home) == nil)
         try store.setSetting("projectRoots", "[\"/elsewhere\"]")
-        #expect(try !ProjectRoots.seedIfUnset(store: store, home: home))
-        #expect(try roots(store) == ["/elsewhere"])
+        #expect(try ProjectRoots.onboardingSuggestions(store: store, home: home) == nil)
+        #expect(try store.setting("projectRoots") == "[\"/elsewhere\"]")
+    }
+
+    @Test func encodeRoundTrips() throws {
+        let json = try ProjectRoots.encode(["/Users/x/Developer"])
+        #expect(json == "[\"/Users/x/Developer\"]")
+        #expect(try JSONDecoder().decode([String].self, from: Data(json.utf8)) == ["/Users/x/Developer"])
     }
 
     @Test func suggestionsAreTildePaths() {

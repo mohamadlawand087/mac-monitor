@@ -70,18 +70,12 @@ public actor MonitorEngine {
 
     // MARK: Lifecycle
 
-    /// Seeds the project folders on first launch, takes the baseline if it has never completed, then
-    /// schedules every loop and the FSEvents watcher.
+    /// Takes the baseline if it has never completed, then schedules every loop and the FSEvents watcher.
     public func start() async {
         guard !started else { return }
         started = true
         generation &+= 1
         let myGeneration = generation
-        do {
-            try ProjectRoots.seedIfUnset(store: store, home: scanner.home)
-        } catch {
-            log.error("seeding projectRoots failed: \(String(describing: error), privacy: .public)")
-        }
         reloadSettings()
         baselineComplete = (try? store.setting("baselineComplete")) == "1"
         if !baselineComplete { await runBaseline() }

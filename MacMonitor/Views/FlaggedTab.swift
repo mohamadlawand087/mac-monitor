@@ -24,6 +24,10 @@ struct FlaggedTab: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if !model.projectRootSuggestions.isEmpty {
+                ProjectRootsBanner(model: model)
+                Divider()
+            }
             if model.notificationsDenied {
                 Label("Notifications are off — enable them in System Settings to be alerted.",
                       systemImage: "bell.slash")

@@ -566,20 +566,19 @@ private func reading(_ pid: Int32, _ billed: UInt64) -> EnergyReading {
         await h.engine.stop()
     }
 
-    @Test func startSeedsProjectRootsBeforeBaseline() async throws {
+    /// Onboarding only suggests folders: start() never writes projectRoots, so nothing is muted by default.
+    @Test func startDoesNotSeedProjectRoots() async throws {
         let h = try Harness()
         try FileManager.default.createDirectory(atPath: h.home + "/Developer/app/.build", withIntermediateDirectories: true)
         await h.engine.start()
         await h.engine.stop()
-        let json = try #require(try h.store.setting("projectRoots"))
-        #expect(try JSONDecoder().decode([String].self, from: Data(json.utf8)) == [h.home + "/Developer"])
+        #expect(try h.store.setting("projectRoots") == nil)
 
-        // The seeded roots are already applied: an ad-hoc build under them is not flagged.
         let tool = h.home + "/Developer/app/.build/tool"
         h.categories.set([tool: .adHoc])
         h.procs.add(85, tool)
         await h.engine.execTick()
-        #expect(await h.sink.delivered.isEmpty)
+        #expect(await h.sink.delivered.map(\.title) == ["Unsigned program running"])
     }
 
     @Test func startKeepsExplicitlyEmptyProjectRoots() async throws {

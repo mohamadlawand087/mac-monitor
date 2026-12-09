@@ -156,6 +156,46 @@ struct WindowVisibilityObserver: NSViewRepresentable {
     }
 }
 
+/// First-run offer of the existing suggested project folders, shown until `projectRoots` is set.
+/// Nothing is muted until the owner presses Add.
+struct ProjectRootsBanner: View {
+    let model: AppModel
+    /// Called with the saved folders after Add succeeds.
+    var onAdded: ([String]) -> Void = { _ in }
+
+    var body: some View {
+        if !model.projectRootSuggestions.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Label {
+                    Text("Found folders where you build code: \(list). Unsigned builds in project folders won't alert.")
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "folder.badge.questionmark")
+                }
+                HStack {
+                    Button("Add as project folders") {
+                        Task {
+                            if let saved = await model.acceptProjectRootSuggestions() { onAdded(saved) }
+                        }
+                    }
+                    Button("Not now") {
+                        Task { await model.declineProjectRootSuggestions() }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(.blue.opacity(0.1))
+        }
+    }
+
+    private var list: String {
+        model.projectRootSuggestions
+            .map { Display.text(($0 as NSString).abbreviatingWithTildeInPath) }
+            .joined(separator: ", ")
+    }
+}
+
 // MARK: - Shared display helpers
 
 /// Every string shown in the dashboard goes through here: sanitized, capped at 300 characters,

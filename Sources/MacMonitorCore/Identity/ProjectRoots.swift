@@ -2,7 +2,7 @@ import Foundation
 
 /// The `projectRoots` setting: folders whose build output is tagged "dev build" and never notified.
 public enum ProjectRoots {
-    /// Folders offered in Settings, and seeded on first launch when they exist.
+    /// Folders offered in onboarding and Settings when they exist.
     public static let suggested = ["~/Developer", "~/Projects", "~/Desktop/work"]
 
     /// Expands a leading "~" against `home` (not the process's home, so tests can use a fake one).
@@ -20,16 +20,18 @@ public enum ProjectRoots {
         }
     }
 
-    /// First launch only: when `projectRoots` has never been set, saves the suggested folders that
-    /// exist (possibly none, saved as "[]"). A value already saved, even "[]", is never touched.
-    /// Returns true when it wrote the setting.
-    @discardableResult
-    public static func seedIfUnset(store: Store, home: String) throws -> Bool {
-        guard try store.setting("projectRoots") == nil else { return false }
+    /// Onboarding: while `projectRoots` has never been set, the suggested folders that exist (possibly
+    /// none); nil once it has been set, even to "[]". Writes nothing: the owner chooses whether to add
+    /// them, because a project folder mutes alerts for unsigned builds inside it.
+    public static func onboardingSuggestions(store: Store, home: String) throws -> [String]? {
+        guard try store.setting("projectRoots") == nil else { return nil }
+        return existingSuggestions(home: home)
+    }
+
+    /// The setting's JSON form.
+    public static func encode(_ roots: [String]) throws -> String {
         let enc = JSONEncoder()
         enc.outputFormatting = .withoutEscapingSlashes
-        let data = try enc.encode(existingSuggestions(home: home))
-        try store.setSetting("projectRoots", String(decoding: data, as: UTF8.self))
-        return true
+        return String(decoding: try enc.encode(roots), as: UTF8.self)
     }
 }

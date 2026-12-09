@@ -20,6 +20,11 @@ struct SettingsTab: View {
 
     var body: some View {
         Form {
+            if !model.projectRootSuggestions.isEmpty {
+                Section {
+                    ProjectRootsBanner(model: model) { roots = $0 }
+                }
+            }
             Section("General") {
                 Toggle("Launch at login", isOn: Binding(get: { launchAtLogin }, set: setLaunchAtLogin))
                 if let loginError {
@@ -148,13 +153,12 @@ struct SettingsTab: View {
         write("sampleIntervalSeconds", seconds.map(String.init))
     }
 
-    private func write(_ key: String, _ value: String?, then: (@Sendable () async -> Void)? = nil) {
+    private func write(_ key: String, _ value: String?) {
         guard let store = model.store else { return }
         Task {
             do {
                 try await Task.detached { try store.setSetting(key, value) }.value
                 saveError = nil
-                await then?()
             } catch {
                 saveError = "Could not save the setting: \(error.localizedDescription)"
                 log.error("saving \(key, privacy: .public) failed: \(String(describing: error), privacy: .public)")
@@ -164,10 +168,12 @@ struct SettingsTab: View {
 
     private func saveRoots(_ new: [String]) {
         roots = new
-        guard let data = try? JSONEncoder().encode(new) else { return }
-        let engine = model.engine
-        write("projectRoots", String(decoding: data, as: UTF8.self)) {
-            await engine?.reloadSettings()
+        Task {
+            if await model.saveProjectRoots(new) {
+                saveError = nil
+            } else {
+                saveError = "Could not save the project folders."
+            }
         }
     }
 

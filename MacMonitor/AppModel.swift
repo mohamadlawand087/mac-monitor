@@ -33,6 +33,9 @@ final class AppModel {
     var resettingBaseline = false
     /// Mirrors the `baselineComplete` setting; "Reset baseline" stays disabled until it is set.
     var baselineComplete = false
+    /// Existing suggested project folders, while `projectRoots` has never been set; the Flagged and
+    /// Settings tabs offer them in a banner. Empty when there is nothing to offer.
+    var projectRootSuggestions: [String] = []
 
     @ObservationIgnored private var dashboardVisible = false
     @ObservationIgnored private var timer: Task<Void, Never>?
@@ -49,20 +52,22 @@ final class AppModel {
     func refresh() {
         guard let store else { return }
         Task {
-            let result = await Task.detached { () -> ([AppEnergyRow], [FlagRecord], Bool)? in
+            let result = await Task.detached { () -> ([AppEnergyRow], [FlagRecord], Bool, [String])? in
                 do {
                     let now = Date()
                     let rows = try store.energyReport(since: now.addingTimeInterval(-3600), now: now)
                     return (Array(rows.prefix(5)), try store.flags(includeReviewed: true),
-                            try store.setting("baselineComplete") == "1")
+                            try store.setting("baselineComplete") == "1",
+                            try ProjectRoots.onboardingSuggestions(store: store, home: NSHomeDirectory()) ?? [])
                 } catch {
                     log.error("refresh failed: \(String(describing: error), privacy: .public)")
                     return nil
                 }
             }.value
-            guard let (rows, all, baselineDone) = result else { return }
+            guard let (rows, all, baselineDone, suggestions) = result else { return }
             topNow = rows
             baselineComplete = baselineDone
+            projectRootSuggestions = suggestions
             flags = all
             unreviewedCount = all.filter { !$0.reviewed }.count
             refreshGeneration &+= 1
@@ -115,6 +120,36 @@ final class AppModel {
             }
             refresh()
         }
+    }
+
+    /// Saves the suggested folders as project folders. Returns the saved list, or nil on failure.
+    @discardableResult
+    func acceptProjectRootSuggestions() async -> [String]? {
+        let roots = projectRootSuggestions
+        guard await saveProjectRoots(roots) else { return nil }
+        return roots
+    }
+
+    /// Saves "[]": an explicit choice, so the suggestions are never offered again.
+    func declineProjectRootSuggestions() async {
+        await saveProjectRoots([])
+    }
+
+    /// Writes the `projectRoots` setting, applies it to the engine, and refreshes.
+    @discardableResult
+    func saveProjectRoots(_ roots: [String]) async -> Bool {
+        guard let store else { return false }
+        do {
+            let json = try ProjectRoots.encode(roots)
+            try await Task.detached { try store.setSetting("projectRoots", json) }.value
+        } catch {
+            log.error("saving projectRoots failed: \(String(describing: error), privacy: .public)")
+            return false
+        }
+        projectRootSuggestions = []
+        await engine?.reloadSettings()
+        refresh()
+        return true
     }
 
     func reveal(path: String) {
