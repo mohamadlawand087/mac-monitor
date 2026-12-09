@@ -1,5 +1,4 @@
 import SwiftUI
-import Charts
 import MacMonitorCore
 import os
 
@@ -107,29 +106,32 @@ struct EnergyTab: View {
         .task(id: LoadKey(range: range, generation: model.refreshGeneration)) { await load() }
     }
 
+    /// Top 10 as plain rows: name, bar, percentage. Each row is keyed by the node id, so two apps
+    /// with the same name never merge, and the label always sits beside its own bar.
     private var chart: some View {
         let top = Array(nodes.prefix(10))
-        return Chart(top) { node in
-            BarMark(x: .value("Share", node.share),
-                    y: .value("App", Display.text(node.name)))
-                .foregroundStyle(Color.accentColor.gradient)
-                .annotation(position: .trailing) {
-                    Text(node.share, format: .percent.precision(.fractionLength(0)))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-        }
-        .chartXAxis {
-            AxisMarks { value in
-                AxisGridLine()
-                AxisValueLabel {
-                    if let v = value.as(Double.self) {
-                        Text(v, format: .percent.precision(.fractionLength(0)))
+        let maxShare = max(top.map(\.share).max() ?? 0, 0.0001)
+        return VStack(alignment: .leading, spacing: 6) {
+            ForEach(top) { node in
+                HStack(spacing: 8) {
+                    Text(Display.text(node.name))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(width: 220, alignment: .leading)
+                    GeometryReader { geo in
+                        RoundedRectangle(cornerRadius: 3)
+                            .fill(Color.accentColor.gradient)
+                            .frame(width: max(2, geo.size.width * node.share / maxShare))
                     }
+                    .frame(height: 12)
+                    Text(node.share, format: .percent.precision(.fractionLength(0)))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, alignment: .trailing)
                 }
+                .font(.callout)
             }
         }
-        .frame(height: CGFloat(max(top.count, 3)) * 22 + 30)
     }
 
     private var table: some View {

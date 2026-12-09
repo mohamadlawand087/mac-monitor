@@ -223,7 +223,13 @@ public struct IdentityResolver: Sendable {
             }
         }
 
-        let display = bundle.map { (($0 as NSString).lastPathComponent as NSString).deletingPathExtension } ?? base
+        var display = bundle.map { (($0 as NSString).lastPathComponent as NSString).deletingPathExtension } ?? base
+        // Some tools install each release as a file named after its version (e.g. ".../versions/2.1.337").
+        // A bare version number tells the owner nothing, so name it from the signing identifier instead.
+        if bundle == nil, base.first?.isNumber == true, base.allSatisfy({ $0.isNumber || $0 == "." }),
+           let sid = sig.signingIdentifier, let last = sid.split(separator: ".").last, !last.isEmpty {
+            display = String(last)
+        }
 
         if sig.category.isTrustedSigner, let sid = sig.signingIdentifier {
             return Identity(key: "signed:" + (sig.teamID ?? "apple") + ":" + sid,
