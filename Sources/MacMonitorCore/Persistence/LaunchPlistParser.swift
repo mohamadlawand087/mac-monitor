@@ -16,9 +16,7 @@ public enum LaunchPlistParser {
         case is [String: Any]: keepAlive = true
         default: keepAlive = false
         }
-        let material = (program ?? "") + "\u{0}" + args.joined(separator: "\u{0}") + "\u{0}"
-            + (runAtLoad ? "1" : "0") + (keepAlive ? "1" : "0")
-        let hash = sha256Hex(Data(material.utf8))
+        let hash = sha256Hex(data)
         return StartupItem(plistPath: plistPath, label: label, program: program, arguments: args,
                            runAtLoad: runAtLoad, keepAlive: keepAlive, contentHash: hash)
     }

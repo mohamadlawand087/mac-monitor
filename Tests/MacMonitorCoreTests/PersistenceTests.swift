@@ -34,7 +34,11 @@ private func write(_ dict: [String: Any], format: PropertyListSerialization.Prop
     @Test func parsesBinaryPlist() throws {
         let x = try PropertyListSerialization.data(fromPropertyList: makeSample(), format: .xml, options: 0)
         let b = try PropertyListSerialization.data(fromPropertyList: makeSample(), format: .binary, options: 0)
-        #expect(LaunchPlistParser.parse(data: x, plistPath: "/p") == LaunchPlistParser.parse(data: b, plistPath: "/p"))
+        var xi = try #require(LaunchPlistParser.parse(data: x, plistPath: "/p"))
+        let bi = try #require(LaunchPlistParser.parse(data: b, plistPath: "/p"))
+        #expect(xi.contentHash != bi.contentHash)
+        xi.contentHash = bi.contentHash
+        #expect(xi == bi)
     }
 
     @Test func programKeyAndKeepAliveDict() throws {
@@ -60,7 +64,7 @@ private func write(_ dict: [String: Any], format: PropertyListSerialization.Prop
         #expect(LaunchPlistParser.parse(data: Data("nope".utf8), plistPath: "/p") == nil)
     }
 
-    @Test func garbageFileIsSkippedNotThrown() throws {
+    @Test func garbageFileReportedAsPlaceholder() throws {
         let root = try makeTemp() + "/"
         let home = try makeTemp()
         defer { try? FileManager.default.removeItem(atPath: root); try? FileManager.default.removeItem(atPath: home) }
@@ -68,8 +72,10 @@ private func write(_ dict: [String: Any], format: PropertyListSerialization.Prop
         try write(makeSample(), to: dir + "/good.plist")
         try "nope".write(toFile: dir + "/bad.plist", atomically: true, encoding: .utf8)
         let items = PersistenceScanner(home: home, root: root).scan()
-        #expect(items.count == 1)
-        #expect(items[0].label == "com.x")
+        #expect(items.count == 2)
+        let bad = try #require(items.first { $0.plistPath.hasSuffix("bad.plist") })
+        #expect(bad.program == nil && bad.label == nil && bad.contentHash.count == 64)
+        #expect(items.contains { $0.label == "com.x" })
     }
 
     @Test func findsBundledAgentsAndLoginItems() throws {
@@ -92,7 +98,7 @@ private func write(_ dict: [String: Any], format: PropertyListSerialization.Prop
         #expect(items.map(\.plistPath) == items.map(\.plistPath).sorted())
     }
 
-    @Test func skipsSymlinksAndOversized() throws {
+    @Test func symlinkAndOversizedAreReported() throws {
         let root = try makeTemp() + "/"
         let home = try makeTemp()
         let outside = try makeTemp()
@@ -101,10 +107,49 @@ private func write(_ dict: [String: Any], format: PropertyListSerialization.Prop
         try write(makeSample(), to: outside + "/real.plist")
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         try FileManager.default.createSymbolicLink(atPath: dir + "/link.plist", withDestinationPath: outside + "/real.plist")
+        try FileManager.default.createSymbolicLink(atPath: dir + "/dangling.plist", withDestinationPath: outside + "/missing.plist")
+        try FileManager.default.createDirectory(atPath: dir + "/subdir", withIntermediateDirectories: true)
         var big = makeSample()
         big["Pad"] = String(repeating: "a", count: 1_100_000)
         try write(big, to: dir + "/big.plist")
-        #expect(PersistenceScanner(home: home, root: root).scan().isEmpty)
+        let items = PersistenceScanner(home: home, root: root).scan()
+        #expect(items.count == 3)
+        let link = try #require(items.first { $0.plistPath == dir + "/link.plist" })
+        #expect(link.program == "/usr/local/bin/x")
+        let dangling = try #require(items.first { $0.plistPath == dir + "/dangling.plist" })
+        #expect(dangling.label == nil && dangling.program != nil)
+        let bigItem = try #require(items.first { $0.plistPath == dir + "/big.plist" })
+        #expect(bigItem.program == nil && bigItem.label == nil && bigItem.contentHash.count == 64)
+    }
+
+    @Test func nonPlistExtensionStillScanned() throws {
+        let root = try makeTemp() + "/"
+        let home = try makeTemp()
+        defer { try? FileManager.default.removeItem(atPath: root); try? FileManager.default.removeItem(atPath: home) }
+        try write(makeSample(), to: home + "/Library/LaunchAgents/com.x.agent")
+        let items = PersistenceScanner(home: home, root: root).scan()
+        #expect(items.count == 1 && items[0].label == "com.x")
+    }
+
+    @Test func hashChangesWhenEnvironmentChanges() throws {
+        var d2 = makeSample()
+        d2["EnvironmentVariables"] = ["DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib"]
+        let a = try PropertyListSerialization.data(fromPropertyList: makeSample(), format: .xml, options: 0)
+        let b = try PropertyListSerialization.data(fromPropertyList: d2, format: .xml, options: 0)
+        #expect(LaunchPlistParser.parse(data: a, plistPath: "/p")?.contentHash != LaunchPlistParser.parse(data: b, plistPath: "/p")?.contentHash)
+    }
+
+    @Test func unreadableFileReported() throws {
+        guard getuid() != 0 else { return }
+        let root = try makeTemp() + "/"
+        let home = try makeTemp()
+        defer { try? FileManager.default.removeItem(atPath: root); try? FileManager.default.removeItem(atPath: home) }
+        let path = home + "/Library/LaunchAgents/locked.plist"
+        try write(makeSample(), to: path)
+        chmod(path, 0)
+        defer { chmod(path, 0o644) }
+        let items = PersistenceScanner(home: home, root: root).scan()
+        #expect(items.count == 1 && items[0].program == nil && items[0].contentHash.count == 64)
     }
 
     @Test func watchedDirectories() {
