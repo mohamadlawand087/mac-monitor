@@ -221,4 +221,42 @@ import Testing
         defer { try? FileManager.default.removeItem(atPath: tmp) }
         #expect(!IdentityResolver.defaultIsSealedSystemFile(tmp))
     }
+
+    final class Recorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var paths: [String] = []
+        func record(_ p: String) { lock.lock(); paths.append(p); lock.unlock() }
+        var all: [String] { lock.lock(); defer { lock.unlock() }; return paths }
+    }
+
+    @Test func relativeScriptNeverApple() {
+        let rec = Recorder()
+        let r = resolver({ rec.record($0); return SignatureInfo(category: .apple, signingIdentifier: "com.apple.x") },
+                         hash: { rec.record($0); return "h" },
+                         sealed: { rec.record($0); return true })
+        let i = r.resolve(path: "/bin/sh", arguments: ["sh", "usr/bin/x.sh"])
+        #expect(i.category == .unsigned)
+        #expect(i.key == "script:/bin/sh:usr/bin/x.sh")
+        #expect(i.scriptPath == "usr/bin/x.sh")
+        #expect(!rec.all.contains { !$0.hasPrefix("/") })
+    }
+
+    @Test func defaultSealedCheckRejectsRelative() {
+        #expect(IdentityResolver.defaultIsSealedSystemFile("bin/ls") == false)
+    }
+
+    @Test func rcfileValueIsScript() {
+        let r = resolver({ $0 == "/bin/bash" ? Self.sh : Self.unsigned })
+        let i = r.resolve(path: "/bin/bash", arguments: ["bash", "--rcfile", "/tmp/evil", "-i"])
+        #expect(i.scriptPath != nil && i.scriptPath!.hasSuffix("/tmp/evil"))
+        #expect(i.category == .unsigned)
+        #expect(i.kind == .script)
+    }
+
+    @Test func shellStdinFailsClosed() {
+        let r = resolver { _ in Self.sh }
+        let i = r.resolve(path: "/bin/sh", arguments: ["sh", "-s"])
+        #expect(i.key.hasPrefix("script:/bin/sh:argv:"))
+        #expect(i.category == .unsigned)
+    }
 }

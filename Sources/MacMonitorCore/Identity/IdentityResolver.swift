@@ -32,6 +32,7 @@ public struct IdentityResolver: Sendable {
     /// True when `path` lives on the sealed, read-only system volume mounted at "/".
     /// /usr/local, /System/Volumes/Data and Homebrew all live on the writable Data volume.
     @Sendable public static func defaultIsSealedSystemFile(_ path: String) -> Bool {
+        guard path.hasPrefix("/") else { return false }
         var st = statfs()
         guard statfs(path, &st) == 0 else { return false }
         let mnt = withUnsafePointer(to: &st.f_mntonname) {
@@ -71,7 +72,9 @@ public struct IdentityResolver: Sendable {
 
     private static let shells: Set<String> = ["sh", "bash", "zsh", "dash", "ksh", "tcsh", "csh", "fish"]
     private static let eFlag: Set<String> = ["ruby", "perl", "node", "deno", "bun", "lua", "osascript"]
-    private static let shellValueOptions: Set<String> = ["-o", "-O", "+o", "+O", "--rcfile", "--init-file"]
+    private static let shellValueOptions: Set<String> = ["-o", "-O", "+o", "+O"]
+    /// Shell options whose value is a file of code the shell executes: treated as the script.
+    private static let shellScriptOptions: Set<String> = ["--rcfile", "--init-file"]
     private static func valueOptions(_ base: String) -> Set<String> {
         if base.hasPrefix("python") { return ["-W", "-X", "-Q"] }
         switch base {
@@ -104,6 +107,13 @@ public struct IdentityResolver: Sendable {
             if isShell {
                 if !valueOpts.contains(t), !t.hasPrefix("--"), !t.hasPrefix("+"), t.dropFirst().contains("c") {
                     return .inline(i + 1 < rest.count ? rest[i + 1] : "", flag: "-c")
+                }
+                if shellScriptOptions.contains(t) {
+                    return i + 1 < rest.count ? .script(rest[i + 1]) : .failClosed
+                }
+                // -s (alone or clustered without c) reads code from stdin: unknowable, fail closed.
+                if !valueOpts.contains(t), !t.hasPrefix("--"), !t.hasPrefix("+"), t.dropFirst().contains("s") {
+                    return .failClosed
                 }
             } else if isPython {
                 if let v = flagValue(t, flag: "-c", rest: rest, at: i) { return .inline(v, flag: "-c") }
@@ -158,6 +168,13 @@ public struct IdentityResolver: Sendable {
                     displayName: "\(base) \(rest.joined(separator: " ").prefix(60))",
                     path: path, scriptPath: nil, category: .unsigned, appBundlePath: bundle)
             case .script(let raw):
+                // Relative paths would resolve against the monitor's cwd, not the target's: never probe them.
+                guard raw.hasPrefix("/") else {
+                    return Identity(
+                        key: "script:" + path + ":" + raw, kind: .script,
+                        displayName: "\(base) \((raw as NSString).lastPathComponent)",
+                        path: path, scriptPath: raw, category: .unsigned, appBundlePath: bundle)
+                }
                 let script = Self.canonicalize(raw)
                 let ssig = signature(script)
                 let category: SignatureCategory
