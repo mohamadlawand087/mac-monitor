@@ -253,6 +253,30 @@ import Testing
         #expect(i.kind == .script)
     }
 
+    @Test func rcfileThenScriptUsesScript() {
+        let r = resolver({ $0 == "/bin/bash" ? Self.sh : Self.unsigned }, sealed: { _ in true })
+        let i = r.resolve(path: "/bin/bash", arguments: ["bash", "--rcfile", "/etc/bashrc", "/tmp/evil.sh"])
+        #expect(i.scriptPath != nil && i.scriptPath!.hasSuffix("/tmp/evil.sh"))
+        #expect(i.kind == .script)
+    }
+
+    @Test func rcfileThenInlineIsInline() {
+        let r = resolver { _ in Self.sh }
+        let i = r.resolve(path: "/bin/bash", arguments: ["bash", "--rcfile", "/etc/bashrc", "-c", "id"])
+        #expect(i.key.hasPrefix("script:/bin/bash:inline:"))
+        #expect(i.scriptPath == nil)
+    }
+
+    @Test func rcfileAloneForcedUnsigned() {
+        let r = resolver({ _ in SignatureInfo(category: .apple, signingIdentifier: "x") },
+                         hash: { _ in "h1" }, sealed: { _ in true })
+        let i = r.resolve(path: "/bin/bash", arguments: ["bash", "--rcfile", "/etc/bashrc", "-i"])
+        #expect(i.category == .unsigned)
+        #expect(i.kind == .script)
+        #expect(i.scriptPath != nil && i.scriptPath!.hasSuffix("/etc/bashrc"))
+        #expect(i.key.hasSuffix(":h1"))
+    }
+
     @Test func shellStdinFailsClosed() {
         let r = resolver { _ in Self.sh }
         let i = r.resolve(path: "/bin/sh", arguments: ["sh", "-s"])

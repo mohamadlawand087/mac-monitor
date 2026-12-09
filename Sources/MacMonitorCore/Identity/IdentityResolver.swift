@@ -73,7 +73,8 @@ public struct IdentityResolver: Sendable {
     private static let shells: Set<String> = ["sh", "bash", "zsh", "dash", "ksh", "tcsh", "csh", "fish"]
     private static let eFlag: Set<String> = ["ruby", "perl", "node", "deno", "bun", "lua", "osascript"]
     private static let shellValueOptions: Set<String> = ["-o", "-O", "+o", "+O"]
-    /// Shell options whose value is a file of code the shell executes: treated as the script.
+    /// Shell rc-file options. A later script, -c or -s wins; the rc file is the identity only for an
+    /// interactive shell (nothing else follows) and is then forced .unsigned, since it can source anything.
     private static let shellScriptOptions: Set<String> = ["--rcfile", "--init-file"]
     private static func valueOptions(_ base: String) -> Set<String> {
         if base.hasPrefix("python") { return ["-W", "-X", "-Q"] }
@@ -86,7 +87,7 @@ public struct IdentityResolver: Sendable {
         }
     }
 
-    private enum Invocation { case inline(String, flag: String), module(String), script(String), failClosed, none }
+    private enum Invocation { case inline(String, flag: String), module(String), script(String), rcfile(String), failClosed, none }
 
     /// Value of a flag given either attached (`-cCODE`) or separate (`-c CODE`).
     private static func flagValue(_ t: String, flag: String, rest: [String], at i: Int) -> String? {
@@ -99,6 +100,7 @@ public struct IdentityResolver: Sendable {
         let isShell = shells.contains(base)
         let isPython = base.hasPrefix("python")
         let valueOpts = isShell ? shellValueOptions : valueOptions(base)
+        var rcfile: String?
         var i = 0
         while i < rest.count {
             let t = rest[i]
@@ -109,7 +111,10 @@ public struct IdentityResolver: Sendable {
                     return .inline(i + 1 < rest.count ? rest[i + 1] : "", flag: "-c")
                 }
                 if shellScriptOptions.contains(t) {
-                    return i + 1 < rest.count ? .script(rest[i + 1]) : .failClosed
+                    guard i + 1 < rest.count else { return .failClosed }
+                    rcfile = rest[i + 1]
+                    i += 2
+                    continue
                 }
                 // -s (alone or clustered without c) reads code from stdin: unknowable, fail closed.
                 if !valueOpts.contains(t), !t.hasPrefix("--"), !t.hasPrefix("+"), t.dropFirst().contains("s") {
@@ -136,6 +141,7 @@ public struct IdentityResolver: Sendable {
         }
         // Only options, nothing recognised. Shells and REPLs keep the interpreter identity;
         // other interpreters fail closed so unknown flags cannot launder a trusted identity.
+        if let rc = rcfile { return .rcfile(rc) }
         if isShell || rest.isEmpty { return .none }
         return .failClosed
     }
@@ -147,7 +153,8 @@ public struct IdentityResolver: Sendable {
 
         if Self.isInterpreter(base) {
             let rest = Array(arguments.dropFirst())
-            switch Self.parseInvocation(base: base, rest: rest) {
+            let invocation = Self.parseInvocation(base: base, rest: rest)
+            switch invocation {
             case .inline(let command, let flag):
                 return Identity(
                     key: "script:" + path + ":inline:" + Self.sha256(command),
@@ -167,7 +174,7 @@ public struct IdentityResolver: Sendable {
                     kind: .script,
                     displayName: "\(base) \(rest.joined(separator: " ").prefix(60))",
                     path: path, scriptPath: nil, category: .unsigned, appBundlePath: bundle)
-            case .script(let raw):
+            case .script(let raw), .rcfile(let raw):
                 // Relative paths would resolve against the monitor's cwd, not the target's: never probe them.
                 guard raw.hasPrefix("/") else {
                     return Identity(
@@ -177,12 +184,13 @@ public struct IdentityResolver: Sendable {
                 }
                 let script = Self.canonicalize(raw)
                 let ssig = signature(script)
-                let category: SignatureCategory
+                var category: SignatureCategory
                 if ssig.category.isTrustedSigner || ssig.category == .invalid || ssig.category == .missing {
                     category = ssig.category
                 } else {
                     category = isSealedSystemFile(script) ? .apple : .unsigned
                 }
+                if case .rcfile = invocation { category = .unsigned }
                 var key = "script:" + path + ":" + script
                 if let h = fileHash(script) { key += ":" + h }
                 return Identity(
