@@ -1,0 +1,25 @@
+name: MacMonitor
+options:
+  deploymentTarget:
+    macOS: "14.0"
+packages:
+  MacMonitorCore:
+    path: .
+targets:
+  MacMonitor:
+    type: application
+    platform: macOS
+    sources:
+      - MacMonitor
+    dependencies:
+      - package: MacMonitorCore
+    settings:
+      base:
+        INFOPLIST_FILE: MacMonitor/Info.plist
+        CODE_SIGN_ENTITLEMENTS: MacMonitor/MacMonitor.entitlements
+        ENABLE_HARDENED_RUNTIME: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.macmonitor.app
+        MARKETING_VERSION: 0.1.0
+        CURRENT_PROJECT_VERSION: 1
+        SWIFT_VERSION: "6.0"
+        GENERATE_INFOPLIST_FILE: NO
