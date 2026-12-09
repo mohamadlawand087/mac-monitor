@@ -16,4 +16,12 @@ import Testing
         #expect(!m.isDevBuild("/Users/u/Downloads/target/x"))
         #expect(!m.isDevBuild("/Users/u/workother/proj/target/x"))
     }
+
+    @Test func dotDotEscapeNotDevBuild() {
+        #expect(!m.isDevBuild("/Users/u/work/../evil/.build/x"))
+        #expect(!m.isDevBuild("relative/.build/x"))
+    }
+    @Test func caseVariantStillMatches() {
+        #expect(m.isDevBuild("/USERS/u/WORK/p/.build/x"))
+    }
 }

@@ -6,8 +6,23 @@ public final class SecStaticCodeInspector: @unchecked Sendable {
     private struct Key: Hashable {
         let path: String
         let inode: UInt64
+        let dev: Int32
+        let size: Int64
         let mtimeSec: Int
         let mtimeNsec: Int
+        let ctimeSec: Int
+        let ctimeNsec: Int
+
+        init(path: String, st: stat) {
+            self.path = path
+            inode = UInt64(st.st_ino)
+            dev = st.st_dev
+            size = Int64(st.st_size)
+            mtimeSec = Int(st.st_mtimespec.tv_sec)
+            mtimeNsec = Int(st.st_mtimespec.tv_nsec)
+            ctimeSec = Int(st.st_ctimespec.tv_sec)
+            ctimeNsec = Int(st.st_ctimespec.tv_nsec)
+        }
     }
 
     private let lock = NSLock()
@@ -18,14 +33,16 @@ public final class SecStaticCodeInspector: @unchecked Sendable {
     public func inspect(path: String) -> SignatureInfo {
         var st = stat()
         guard stat(path, &st) == 0 else { return SignatureInfo(category: .missing) }
-        let key = Key(path: path, inode: UInt64(st.st_ino),
-                      mtimeSec: Int(st.st_mtimespec.tv_sec), mtimeNsec: Int(st.st_mtimespec.tv_nsec))
+        let key = Key(path: path, st: st)
         lock.lock()
         let hit = cache[key]
         lock.unlock()
         if let hit { return hit }
         let (info, definitive) = Self.compute(path: path)
-        if definitive {
+        // Re-stat: if the file changed while we inspected it, don't cache (TOCTOU).
+        var st2 = stat()
+        let stable = stat(path, &st2) == 0 && Key(path: path, st: st2) == key
+        if definitive && stable {
             lock.lock()
             cache[key] = info
             lock.unlock()
