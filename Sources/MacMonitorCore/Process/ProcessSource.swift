@@ -1,0 +1,94 @@
+import Foundation
+import Darwin
+
+public protocol ProcessSource: Sendable {
+    func allPIDs() -> [Int32]
+    func executablePath(pid: Int32) -> String?
+    func arguments(pid: Int32) -> [String]?
+    func energy(pid: Int32) -> EnergyReading?
+    func topPower() -> [Int32: Double]
+}
+
+public struct LibprocProcessSource: ProcessSource {
+    public init() {}
+
+    public func allPIDs() -> [Int32] {
+        let bytes = proc_listallpids(nil, 0)
+        guard bytes > 0 else { return [] }
+        // Headroom: processes may spawn between the two calls.
+        var pids = [Int32](repeating: 0, count: Int(bytes) / MemoryLayout<Int32>.size + 64)
+        let got = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<Int32>.size))
+        guard got > 0 else { return [] }
+        return pids.prefix(Int(got) / MemoryLayout<Int32>.size).filter { $0 > 0 }
+    }
+
+    public func executablePath(pid: Int32) -> String? {
+        var buf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let n = proc_pidpath(pid, &buf, UInt32(buf.count))
+        guard n > 0 else { return nil }
+        return String(decoding: buf.prefix(Int(n)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    public func arguments(pid: Int32) -> [String]? {
+        var mib: [Int32] = [CTL_KERN, KERN_ARGMAX]
+        var argMax: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctl(&mib, 2, &argMax, &size, nil, 0) == 0, argMax > 0 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: Int(argMax))
+        var len = buffer.count
+        var mib2: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        guard sysctl(&mib2, 3, &buffer, &len, nil, 0) == 0, len > 0 else { return nil }
+        return ProcArgs.parse(Array(buffer.prefix(len)))?.arguments
+    }
+
+    public func energy(pid: Int32) -> EnergyReading? {
+        var info = rusage_info_v4()
+        let rc = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
+            }
+        }
+        guard rc == 0 else { return nil }
+        var tb = mach_timebase_info_data_t()
+        mach_timebase_info(&tb)
+        let ticks = info.ri_user_time &+ info.ri_system_time
+        let ns = tb.denom == 0 ? ticks
+            : UInt64((Double(ticks) * Double(tb.numer) / Double(tb.denom)).rounded())
+        return EnergyReading(pid: pid, billedEnergy: info.ri_billed_energy,
+                             cpuTimeNs: ns,
+                             wakeups: info.ri_interrupt_wkups &+ info.ri_pkg_idle_wkups)
+    }
+
+    public func topPower() -> [Int32: Double] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/top")
+        p.arguments = ["-l", "2", "-s", "1", "-stats", "pid,power"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        do { try p.run() } catch { return [:] }
+
+        let timedOut = TimeoutFlag()
+        let killer = DispatchWorkItem {
+            timedOut.set()
+            if p.isRunning { p.terminate() }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5, execute: killer)
+
+        // Read to EOF before waiting, so a full pipe buffer cannot deadlock top.
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        killer.cancel()
+        if timedOut.value { return [:] }
+        guard let text = String(data: data, encoding: .utf8) else { return [:] }
+        return TopParser.parsePower(text)
+    }
+}
+
+private final class TimeoutFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    func set() { lock.lock(); flag = true; lock.unlock() }
+    var value: Bool { lock.lock(); defer { lock.unlock() }; return flag }
+}
