@@ -135,6 +135,27 @@ own.
   - App is `LSUIElement` (no Dock icon). Login item registered via `SMAppService.mainApp` on
     first launch (toggle in Settings).
 
+### Provenance ("where did this come from?"), added 2026-12-09 at the owner's request
+
+For any process identity or startup item, the dashboard shows a Details panel with everything that can be learned locally, with no network:
+
+- **Origin:**
+  - `com.apple.quarantine` xattr: the downloading agent, a timestamp, and an event UUID. The UUID is looked up in `~/Library/Preferences/com.apple.LaunchServices.QuarantineEventsV2` to get the data and origin URLs.
+  - `kMDItemWhereFroms`, and whether `com.apple.provenance` is present.
+  - Installer package receipt, from `pkgutil --file-info`, run on demand only.
+  - Homebrew formula or cask, version and install time, from Cellar/Caskroom paths and `INSTALL_RECEIPT.json`. Never by running `brew`.
+  - App Store, via `_MASReceipt`.
+  - On the sealed system volume, which means it ships with macOS.
+- **Trust:** signer and team, category, and notarized status (the `notarized` requirement, checked locally only).
+- **How it runs:** the parent process chain at first sight, up to 4 ancestors. Also the startup items whose program is this identity, and, viewed from a startup item, the program it runs.
+- **File facts:** path, bundle id and version, created and modified dates, first seen.
+
+**Capture-time vs on-demand.** Clues that can vanish are captured once, when an identity is first seen, and stored as JSON: the parent chain, quarantine and where-froms, file dates, and the Homebrew match. Everything else (package receipt, notarization, bundle info) is computed when the panel opens.
+
+**Notifications** gain a one-line origin summary, for example "Downloaded by Google Chrome from example.com · 2h ago", "Installed by Homebrew (jq 1.8)" or "Started by Terminal → zsh".
+
+**Limits:** things copied in by scripts or other programs leave no origin trace beyond the parent and the file dates.
+
 ### Distribution
 
 - Xcode project `MacMonitor.xcodeproj`, app target + unit test target for pure logic (identity

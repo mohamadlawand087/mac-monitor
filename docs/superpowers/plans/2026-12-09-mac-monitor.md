@@ -316,18 +316,66 @@ Rules for `resolve` (exact):
 
 ---
 
-### Task 10: Dashboard and settings
+### Task 10: Provenance capture and lookup (core)
+
+**Files:**
+- Create: `Sources/MacMonitorCore/Provenance/Provenance.swift`, `Sources/MacMonitorCore/Provenance/ProvenanceInspector.swift`, `Sources/MacMonitorCore/Provenance/QuarantineReader.swift`, `Sources/MacMonitorCore/Provenance/OriginSummary.swift`
+- Modify: `Sources/MacMonitorCore/Store/Store.swift` (provenance table + queries), `Sources/MacMonitorCore/Process/ProcessSource.swift` (`parentPID`), `Sources/MacMonitorCore/Engine/MonitorEngine.swift` (capture on first sight; origin line in flags)
+- Test: `Tests/MacMonitorCoreTests/ProvenanceTests.swift`, plus additions to `StoreTests`, `MonitorEngineTests`
+
+**Interfaces:**
+- Consumes: `Store`, `MonitorEngine`, `ProcessSource`, `IdentityRecord`, `AlertDecision`/`AlertRules.sanitize` (Task 7).
+- Produces (all `public`, `Sendable`, `Codable`, `Equatable`):
+  - `struct QuarantineInfo { agent: String?; date: Date?; eventID: String?; dataURL: String?; originURL: String? }`
+  - `struct HomebrewInfo { name: String; version: String; kind: String /* "formula" | "cask" */; installedAt: Date? }`
+  - `struct ParentLink { pid: Int32; path: String?; name: String }`
+  - `struct CapturedProvenance { capturedAt: Date; parentChain: [ParentLink]; quarantine: QuarantineInfo?; whereFroms: [String]; hasProvenanceXattr: Bool; homebrew: HomebrewInfo?; fileCreated: Date?; fileModified: Date?; onSealedSystemVolume: Bool; appStore: Bool }`
+  - `struct PackageReceipt { id: String; version: String?; installDate: Date? }`
+  - `struct OnDemandProvenance { packageReceipt: PackageReceipt?; notarized: Bool?; bundleID: String?; bundleVersion: String? }`
+  - `protocol ProvenanceSource: Sendable { func capture(path: String, pid: Int32?, now: Date) -> CapturedProvenance; func onDemand(path: String) -> OnDemandProvenance }`
+  - `final class ProvenanceInspector: ProvenanceSource` — `init(processes: ProcessSource, quarantineDB: String = "~/Library/Preferences/com.apple.LaunchServices.QuarantineEventsV2" expanded, brewPrefixes: [String] = ["/opt/homebrew", "/usr/local"], isSealedSystemFile: @Sendable (String)->Bool = IdentityResolver.defaultIsSealedSystemFile, runPkgutil: @Sendable (String) -> String? = default runs `/usr/sbin/pkgutil --file-info <path>` with 5 s timeout)`
+  - `enum QuarantineReader { static func parseXattr(_ value: String) -> QuarantineInfo?; static func lookupURLs(eventID: String, dbPath: String) -> (data: String?, origin: String?) }` — xattr format `flags;hexSeconds;agent;UUID`; DB opened read-only (`SQLITE_OPEN_READONLY`), table `LSQuarantineEvent`, columns `LSQuarantineEventIdentifier`, `LSQuarantineDataURLString`, `LSQuarantineOriginURLString`.
+  - `enum OriginSummary { static func line(_ p: CapturedProvenance, now: Date) -> String? }` — first match wins: quarantine → `"Downloaded by <agent> from <host of originURL ?? dataURL> · <relative time>"` (omit missing parts); homebrew → `"Installed by Homebrew (<name> <version>)"`; appStore → `"From the Mac App Store"`; sealed → `"Part of macOS"`; parent chain non-empty → `"Started by " + names (outermost→innermost, max 3) joined " → "`; else nil. Result passed through `AlertRules.sanitize`.
+  - `ProcessSource.parentPID(pid:) -> Int32?` (from `proc_bsdinfo.pbi_ppid`).
+  - Store: `func saveProvenance(identityID: Int64, _ p: CapturedProvenance)` (insert-or-ignore: first capture wins), `func provenance(identityID: Int64) -> CapturedProvenance?`, `func startupItems(forIdentityID: Int64) -> [StartupItemRecord]`, `func identity(id: Int64) -> IdentityRecord?`.
+  - Engine: when `upsertIdentity` returns `isNew`, call `provenance.capture(path:pid:now:)` and `saveProvenance`. When adding a process flag, append `"\n" + OriginSummary.line(...)` to the detail if non-nil. New init param `provenance: ProvenanceSource` (tests inject a fake).
+
+Rules:
+- Homebrew match: path (after symlink resolution) under `<prefix>/Cellar/<name>/<version>/` → formula; `<prefix>/Caskroom/<name>/<version>/` → cask; or an `.app` whose `INSTALL_RECEIPT.json`/Caskroom entry names it (cask apps live in /Applications: match by scanning `<prefix>/Caskroom/*/<version>/*.app` names, cached per inspector, refreshed at most hourly). `installedAt` from `INSTALL_RECEIPT.json` `time` (Unix seconds) when present, else Cellar dir creation date.
+- Parent chain: walk `parentPID` up to 4 levels or until pid ≤ 1 (include launchd as `name: "launchd"` when reached); `name` = basename of path, or app name if inside an `.app`.
+- Quarantine xattr read with `getxattr(path, "com.apple.quarantine", …, XATTR_NOFOLLOW)`; also check the containing `.app` bundle when the path is inside one (the xattr is usually on the bundle). `whereFroms` from `kMDItemWhereFroms` xattr (binary plist array of strings) on the file or containing bundle.
+- `notarized`: `SecStaticCodeCheckValidity` with requirement `notarized` — local, no network flags. `appStore`: `_MASReceipt` in the containing bundle.
+- All reads capped (xattrs ≤ 64 KiB), never throw, missing data → nil/empty. No network.
+
+- [ ] **Step 1: Failing tests** (`ProvenanceTests`, temp files + fakes):
+  - `parsesQuarantineXattr`: `"0083;6553f100;Google Chrome;A1B2C3D4-0000-0000-0000-000000000001"` → agent `"Google Chrome"`, date = 0x6553f100 seconds, eventID `"A1B2…01"`.
+  - `quarantineURLsFromDB`: create temp sqlite with `LSQuarantineEvent` table + row → `lookupURLs` returns both URLs.
+  - `readsRealXattrFromTempFile`: `setxattr` quarantine + where-froms on a temp file → `capture` fills `quarantine.agent` and `whereFroms`.
+  - `homebrewFormulaFromCellarPath`: temp prefix with `Cellar/jq/1.8/bin/jq` + `INSTALL_RECEIPT.json` `{"time": 1700000000}` → `HomebrewInfo(name:"jq", version:"1.8", kind:"formula", installedAt: 1700000000)`.
+  - `parentChainStopsAtLaunchd`: fake process source pid 500→400→1 → chain `[400's name, "launchd"]` (immediate parent first).
+  - `originLineDownloaded`: → `"Downloaded by Google Chrome from example.com · 2h ago"` (now = date + 7200).
+  - `originLineHomebrew`, `originLineParentChain` (`"Started by Terminal → zsh"`), `originLineNilWhenNothingKnown`.
+  - `originLineSanitized`: agent `"Evil\nApple"` → contains `"Evil?Apple"`.
+  - `realOnDemandForSystemBinary`: `onDemand("/bin/ls")` doesn't crash; `notarized` non-nil or nil acceptable; `packageReceipt` nil for `/bin/ls` acceptable.
+  - Store: `provenanceFirstCaptureWins`, `startupItemsForIdentity`.
+  - Engine: `newIdentityCapturesProvenanceOnce` (fake provenance counts calls: one per new identity, zero for already-known), `flagDetailIncludesOriginLine`.
+- [ ] **Step 2:** Run → FAIL. **Step 3:** Implement. **Step 4:** Run → PASS; full suite PASS. Commit `feat(core): provenance capture and lookup`.
+
+---
+
+### Task 11: Dashboard, Details panel and settings
 
 **Files:**
 - Create: `MacMonitor/Views/Dashboard.swift`, `EnergyTab.swift`, `FlaggedTab.swift`, `StartupTab.swift`, `SettingsTab.swift`
 - Modify: `MacMonitor/MacMonitorApp.swift` (window content)
 
 **Interfaces:**
-- Consumes: `AppModel` (Task 9), `Store` queries (Task 4), `LoginItem` (Task 9), `MonitorEngine.reloadSettings()`.
+- Consumes: `AppModel` (Task 9), `Store` queries (Tasks 4, 10), `ProvenanceInspector.onDemand` (Task 10), `LoginItem` (Task 9), `MonitorEngine.reloadSettings()`.
 - Produces: UI only.
   - *Energy*: segmented `1h / 24h / 7d`; Swift Charts horizontal bar of top 10 groups by share; list with disclosure groups (members), columns name, share %, signer (category badge — `Unsigned`/`Ad-hoc` in red, `Developer ID: <signer>`, `Apple`), first seen (relative), "dev build" tag where applicable.
   - *Flagged*: unreviewed list (toggle "Show reviewed"), reason icon, title, detail, buttons "Mark known" (marks identity/startup known + reviewed), "Dismiss" (reviewed only), "Reveal in Finder". Scrolls to/selects `selectedFlagID`. Banner when `notificationsDenied`: "Notifications are off — enable them in System Settings to be alerted."
   - *Startup items*: table of all items; filter `All / New & changed / Baseline / Removed`; highlight items with `firstSeen` or `changedAt` in last 7 days.
+  - *Details panel* (sheet or trailing inspector, opened from any Energy row member, Flagged item, or Startup item): sections **Origin** (quarantine agent/date/URLs, where-froms, Homebrew, App Store, package receipt, "Part of macOS"), **Trust** (signer, team, category, notarized), **How it runs** (parent chain at first sight; startup items that run it — or, for a startup item, the program it runs with a link to its Details), **File** (path with Reveal in Finder, bundle id/version, created/modified, first seen). Captured data from `store.provenance(identityID:)`; on-demand data loaded off the main thread when the panel opens. Missing data shows "Unknown", never hidden silently. Flagged rows show the origin line under the detail.
   - *Settings*: Launch at login toggle, Notifications toggle, energy sample interval picker (Auto 60/120 s, 30 s, 120 s, 300 s → `sampleIntervalSeconds`, Auto = nil), project folders list (add via `NSOpenPanel`, remove) saved to `projectRoots` JSON then `engine.reloadSettings()`, data location + "Reset baseline" (confirm dialog; clears `baselineComplete`, restarts engine).
 - [ ] **Step 1:** Implement. Build → BUILD SUCCEEDED.
 - [ ] **Step 2: Manual verification:** after ≥ 2 energy ticks, Energy tab lists apps with Chrome-style helpers grouped; switching ranges changes data; Flagged "Mark known" on the Task 9 test item removes the badge; adding `~/Desktop/work` as a project root then running an ad-hoc binary from `~/Desktop/work/x/.build/` produces no notification but appears tagged "dev build".
@@ -335,14 +383,14 @@ Rules for `resolve` (exact):
 
 ---
 
-### Task 11: Release pipeline and Homebrew cask
+### Task 12: Release pipeline and Homebrew cask
 
 **Files:**
 - Create: `scripts/release.sh`, `packaging/mac-monitor.rb.template`, `ExportOptions.plist`
 - Modify: `README.md` (release + install sections)
 
 **Interfaces:**
-- Consumes: app target (Tasks 1, 9, 10).
+- Consumes: app target (Tasks 1, 9, 11).
 - Produces:
   - `scripts/release.sh <version>` (bash, `set -euo pipefail`), env: `TEAM_ID` (required), `NOTARY_PROFILE` (default `macmonitor-notary`, created once with `xcrun notarytool store-credentials`). Steps: `xcodegen generate` → `xcodebuild archive` with `MARKETING_VERSION=<version>`, `CODE_SIGN_IDENTITY="Developer ID Application"`, `DEVELOPMENT_TEAM=$TEAM_ID`, `OTHER_CODE_SIGN_FLAGS=--timestamp` → `xcodebuild -exportArchive` (`ExportOptions.plist` method `developer-id`) → `codesign --verify --deep --strict` → `ditto -c -k --keepParent MacMonitor.app dist/MacMonitor-<version>.zip` → `notarytool submit --wait` → `stapler staple MacMonitor.app` → re-zip → `spctl -a -vv MacMonitor.app` must say `source=Notarized Developer ID` → print sha256 → render `dist/mac-monitor.rb` from template.
   - Cask template fields: `version "{{VERSION}}"`, `sha256 "{{SHA256}}"`, `url "https://github.com/{{GITHUB_REPO}}/releases/download/v#{version}/MacMonitor-#{version}.zip"`, `name "Mac Monitor"`, `desc "Menu bar battery and background-process monitor"`, `depends_on macos: ">= :sonoma"`, `app "MacMonitor.app"`, `uninstall quit: "com.macmonitor.app", login_item: "Mac Monitor"`, `zap trash: ["~/Library/Application Support/MacMonitor", "~/Library/Preferences/com.macmonitor.app.plist"]`.
