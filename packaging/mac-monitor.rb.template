@@ -1,0 +1,32 @@
+cask "mac-monitor" do
+  version "{{VERSION}}"
+  sha256 "{{SHA256}}"
+
+  url "https://github.com/{{GITHUB_REPO}}/releases/download/v#{version}/MacMonitor-#{version}.zip"
+  name "Mac Monitor"
+  desc "Menu bar battery and background-process monitor"
+  homepage "https://github.com/{{GITHUB_REPO}}"
+
+  auto_updates false
+  depends_on macos: ">= :sonoma"
+
+  app "MacMonitor.app"
+
+  uninstall quit:       "com.macmonitor.app",
+            login_item: "MacMonitor"
+
+  zap trash: [
+    "~/Library/Application Support/MacMonitor",
+    "~/Library/Preferences/com.macmonitor.app.plist",
+  ]
+
+  caveats <<~EOS
+    On first launch Mac Monitor records a baseline of the login items and
+    background items already on this Mac, so only items added afterwards are
+    reported as new.
+
+    Allow notifications for Mac Monitor when macOS asks (or later in System
+    Settings > Notifications) to receive alerts about new startup items and
+    energy-hungry processes.
+  EOS
+end
