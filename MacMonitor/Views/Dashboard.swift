@@ -43,6 +43,9 @@ struct Dashboard: View {
             List(DashboardSection.allCases, selection: $section) { s in
                 Label(s.title, systemImage: s.symbol)
                     .badge(s == .flagged ? model.unreviewedCount : 0)
+                    // Without this, List tags rows with their String id, which never matches the
+                    // DashboardSection selection, so clicking a row selected nothing.
+                    .tag(s)
             }
             .navigationSplitViewColumnWidth(min: 160, ideal: 180, max: 240)
         } detail: {
@@ -131,8 +134,18 @@ struct WindowVisibilityObserver: NSViewRepresentable {
             }
             tokens.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window,
                                              queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.onChange(false) }
+                MainActor.assumeIsolated {
+                    self?.onChange(false)
+                    // Back to menu-bar-only once the dashboard is closed.
+                    NSApp.setActivationPolicy(.accessory)
+                }
             })
+            // A menu-bar-only (accessory) app is never made active by clicking its window, so the
+            // dashboard never became key and lists ignored clicks. While the dashboard is open,
+            // act as a regular app so the window can take focus.
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate()
+            window.makeKeyAndOrderFront(nil)
             report()
         }
 
@@ -168,7 +181,7 @@ struct ProjectRootsBanner: View {
             VStack(alignment: .leading, spacing: 8) {
                 Label {
                     Text("Found folders where you build code: \(list). Unsigned builds in project folders won't alert.")
-                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(3)
                 } icon: {
                     Image(systemName: "folder.badge.questionmark")
                 }
@@ -243,7 +256,8 @@ struct CategoryBadge: View {
         switch category {
         case .apple: "Apple"
         case .appStore: "App Store"
-        case .developerID: signer.map { "Developer ID: " + Display.text($0) } ?? "Developer ID"
+        // The certificate name already starts with "Developer ID Application: "; show just the company.
+        case .developerID: signer.map { Display.text($0.replacingOccurrences(of: "Developer ID Application: ", with: "")) } ?? "Developer ID"
         case .adHoc: "Ad-hoc"
         case .unsigned: "Unsigned"
         case .invalid: "Invalid signature"
@@ -270,6 +284,20 @@ struct DevBuildTag: View {
             .background(.quaternary, in: Capsule())
             .foregroundStyle(.secondary)
             .help("Under a developer build folder: shown here, never notified")
+    }
+}
+
+/// Marks programs that launchd keeps alive: quitting them only restarts them.
+struct KeepsRestartingTag: View {
+    var body: some View {
+        Label("keeps restarting", systemImage: "arrow.clockwise")
+            .labelStyle(.titleAndIcon)
+            .font(.caption2.weight(.medium))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(.orange.opacity(0.18), in: Capsule())
+            .foregroundStyle(.orange)
+            .help("A startup item keeps this running (KeepAlive). If you quit it, launchd starts it again.")
     }
 }
 

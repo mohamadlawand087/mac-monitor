@@ -151,6 +151,11 @@ public actor MonitorEngine {
 
     // MARK: Ticks
 
+    /// The live processes currently mapped to an identity (for owner-triggered Quit).
+    public func runningPIDs(identityID: Int64) -> [Int32] {
+        pidIdentity.compactMap { $0.value == identityID ? $0.key : nil }
+    }
+
     public func execTick() async {
         let now = clock()
         let pids = Set(processes.allPIDs())

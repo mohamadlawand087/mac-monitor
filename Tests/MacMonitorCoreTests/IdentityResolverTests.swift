@@ -9,6 +9,21 @@ import Testing
         IdentityResolver(signature: sig, fileHash: hash, isSealedSystemFile: sealed)
     }
 
+    @Test func versionNamedBinaryShowsSigningIdentifier() {
+        let r = resolver { _ in SignatureInfo(category: .developerID, teamID: "Q6L2SF6YDW",
+                                              signingIdentifier: "com.anthropic.claude-code", signerName: "X") }
+        let id = r.resolve(path: "/Users/u/.local/share/claude/versions/2.1.337", arguments: ["claude"])
+        #expect(id.displayName == "claude-code")
+        let normal = r.resolve(path: "/usr/local/bin/tool", arguments: ["tool"])
+        #expect(normal.displayName == "tool")
+    }
+
+    @Test func untrustedVersionNamedBinaryKeepsFileName() {
+        let r = resolver({ _ in SignatureInfo(category: .adHoc, teamID: nil, signingIdentifier: "com.apple.Safari", signerName: nil) },
+                         hash: { _ in "h" })
+        #expect(r.resolve(path: "/tmp/1.0", arguments: ["x"]).displayName == "1.0")
+    }
+
     @Test func developerIDKeyedBySignerNotPath() {
         let r = resolver { _ in SignatureInfo(category: .developerID, teamID: "ABC", signingIdentifier: "jq", signerName: "X") }
         let a = r.resolve(path: "/opt/homebrew/Cellar/jq/1.7/bin/jq", arguments: ["jq"])

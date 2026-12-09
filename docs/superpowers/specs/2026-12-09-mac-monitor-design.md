@@ -24,7 +24,9 @@ on Homebrew so others can install it.
 
 ## Non-goals
 
-- Not an antivirus: no malware signatures, no blocking, killing, or quarantining.
+- Not an antivirus: no malware signatures, no blocking or quarantining, and nothing is ever
+  stopped automatically. (The one exception is the owner's own Quit / Force Quit click; see
+  "Quitting from the dashboard".)
 - No exact "mAh per app" figure — macOS doesn't expose one; we use the same kind of energy
   estimate Activity Monitor uses.
 - No network monitoring, no cloud sync, no telemetry. All data stays local.
@@ -155,6 +157,19 @@ For any process identity or startup item, the dashboard shows a Details panel wi
 **Notifications** gain a one-line origin summary, for example "Downloaded by Google Chrome from example.com · 2h ago", "Installed by Homebrew (jq 1.8)" or "Started by Terminal → zsh".
 
 **Limits:** things copied in by scripts or other programs leave no origin trace beyond the parent and the file dates.
+
+### Quitting from the dashboard (added 2026-12-09 at the owner's request)
+
+The Energy table's right-click menu and the Details panel offer **Quit** and **Force Quit…**. Only the owner's click ever triggers them; nothing is stopped automatically.
+
+- **Regular apps** (they have a Dock icon): Quit is the normal Cmd-Q request (`NSRunningApplication.terminate`), so the app can still ask about unsaved work. Force Quit (`forceTerminate`) asks for confirmation first.
+- **Background programs running under the owner's account:** Quit sends SIGTERM to every running process of that identity. Force Quit sends SIGKILL, after a confirmation.
+- **Not offered:**
+  - macOS's own processes (Apple-signed with no regular app);
+  - processes owned by another user or by root, which would need sudo, an anti-goal;
+  - the monitor itself.
+  The panel says which of these applies.
+- **Keeps restarting:** a running identity that is the program of a startup item with `KeepAlive` gets a "Keeps restarting" badge in the Energy table and the Details panel. Quitting it warns that launchd will start it again and names the startup item. Removing that item is the real fix, and stays out of scope.
 
 ### Distribution
 
