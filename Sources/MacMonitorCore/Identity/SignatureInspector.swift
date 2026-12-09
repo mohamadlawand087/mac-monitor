@@ -24,36 +24,50 @@ public final class SecStaticCodeInspector: @unchecked Sendable {
         let hit = cache[key]
         lock.unlock()
         if let hit { return hit }
-        let info = Self.compute(path: path)
-        lock.lock()
-        cache[key] = info
-        lock.unlock()
+        let (info, definitive) = Self.compute(path: path)
+        if definitive {
+            lock.lock()
+            cache[key] = info
+            lock.unlock()
+        }
         return info
     }
 
-    private static func compute(path: String) -> SignatureInfo {
+    /// Returns the result and whether it is definitive (cacheable). Transient or unexpected
+    /// Security failures fail closed to `.invalid` and are never cached.
+    private static func compute(path: String) -> (SignatureInfo, Bool) {
+        let invalid = (SignatureInfo(category: .invalid), false)
         var code: SecStaticCode?
-        guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &code) == errSecSuccess,
-              let code else { return SignatureInfo(category: .unsigned) }
+        let createStatus = SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &code)
+        if createStatus == errSecCSUnsigned { return (SignatureInfo(category: .unsigned), true) }
+        guard createStatus == errSecSuccess, let code else { return invalid }
 
         let validity = SecStaticCodeCheckValidity(
             code, SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate), nil)
-        if validity == errSecCSUnsigned { return SignatureInfo(category: .unsigned) }
+        if validity == errSecCSUnsigned { return (SignatureInfo(category: .unsigned), true) }
 
         var infoRef: CFDictionary?
         let infoStatus = SecCodeCopySigningInformation(
             code, SecCSFlags(rawValue: kSecCSSigningInformation), &infoRef)
-        guard infoStatus == errSecSuccess, let dict = infoRef as? [String: Any],
-              let identifier = dict[kSecCodeInfoIdentifier as String] as? String else {
-            return SignatureInfo(category: .unsigned)
+        guard infoStatus == errSecSuccess, let dict = infoRef as? [String: Any] else { return invalid }
+        guard let identifier = dict[kSecCodeInfoIdentifier as String] as? String else {
+            return (SignatureInfo(category: .unsigned), true)
         }
         let teamID = dict[kSecCodeInfoTeamIdentifier as String] as? String
         let certs = dict[kSecCodeInfoCertificates as String] as? [SecCertificate] ?? []
         let signer = certs.first.flatMap { SecCertificateCopySubjectSummary($0) as String? }
-        func make(_ c: SignatureCategory) -> SignatureInfo {
-            SignatureInfo(category: c, teamID: teamID, signingIdentifier: identifier, signerName: signer)
+        func make(_ c: SignatureCategory) -> (SignatureInfo, Bool) {
+            (SignatureInfo(category: c, teamID: teamID, signingIdentifier: identifier, signerName: signer), true)
         }
-        if validity != errSecSuccess { return make(.invalid) }
+        if validity != errSecSuccess {
+            // Only a genuine signature failure is definitive; other errors may be transient.
+            let definitive = [errSecCSSignatureFailed, errSecCSSignatureInvalid, errSecCSSignatureNotVerifiable,
+                              errSecCSSignatureUnsupported, errSecCSResourcesNotFound, errSecCSResourcesInvalid,
+                              errSecCSResourceDirectoryFailed, errSecCSResourceNotSupported, errSecCSResourceRulesInvalid,
+                              errSecCSStaticCodeChanged, errSecCSBadObjectFormat, errSecCSBadResource]
+                .contains(validity)
+            return (make(.invalid).0, definitive)
+        }
 
         let flags = (dict[kSecCodeInfoFlags as String] as? UInt32) ?? 0
         if flags & SecCodeSignatureFlags.adhoc.rawValue != 0 || certs.isEmpty { return make(.adHoc) }
