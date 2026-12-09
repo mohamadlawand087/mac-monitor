@@ -18,15 +18,19 @@ cask "mac-monitor" do
   zap trash: [
     "~/Library/Application Support/MacMonitor",
     "~/Library/Preferences/com.macmonitor.app.plist",
+    "~/Library/Saved Application State/com.macmonitor.app.savedState",
   ]
 
   caveats <<~EOS
-    On first launch Mac Monitor records a baseline of the login items and
-    background items already on this Mac, so only items added afterwards are
-    reported as new.
+    On first launch Mac Monitor silently records a baseline of the programs
+    running now, the apps in /Applications and ~/Applications, the Homebrew
+    command-line tools, and the startup items (launch agents, launch daemons
+    and login items) already on this Mac. Only what appears afterwards is
+    reported.
 
     Allow notifications for Mac Monitor when macOS asks (or later in System
-    Settings > Notifications) to receive alerts about new startup items and
-    energy-hungry processes.
+    Settings > Notifications) to be alerted about unsigned programs, new
+    programs and new or changed startup items. Energy use is shown in the menu
+    bar and dashboard; it does not trigger notifications.
   EOS
 end
