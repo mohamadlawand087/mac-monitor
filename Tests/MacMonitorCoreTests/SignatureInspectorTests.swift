@@ -87,38 +87,53 @@ import Foundation
         #expect(inspector.inspect(path: copy).category == .unsigned)
     }
 
-    private func firstApp(named names: [String], expecting cat: SignatureCategory) -> (String, SignatureInfo)? {
-        let inspector = SecStaticCodeInspector()
-        for n in names {
-            let app = "/Applications/\(n).app"
-            guard let exe = Bundle(path: app)?.executablePath else { continue }
-            let info = inspector.inspect(path: exe)
-            if info.category == cat { return (app, info) }
-        }
-        return nil
+    private func mainExecutable(_ app: String) -> String? { Bundle(path: app)?.executablePath }
+
+    private func codesignAuthorities(_ app: String) -> String {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        p.arguments = ["-dvv", app]
+        let pipe = Pipe()
+        p.standardError = pipe
+        p.standardOutput = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return "" }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private var installedApps: [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: "/Applications")) ?? [])
+            .filter { $0.hasSuffix(".app") }.sorted().map { "/Applications/\($0)" }
     }
 
     @Test func realDeveloperIDAppIfPresent() {
-        let names = ["Google Chrome", "Slack", "Visual Studio Code", "iTerm", "Firefox", "Docker", "zoom.us", "Zoom", "Canva"]
-        guard let (app, info) = firstApp(named: names, expecting: .developerID) else {
+        // Candidate chosen by codesign output, independent of the inspector under test.
+        let candidate = installedApps.first { app in
+            mainExecutable(app) != nil
+                && codesignAuthorities(app).split(separator: "\n")
+                    .contains { $0.hasPrefix("Authority=Developer ID Application:") }
+        }
+        guard let app = candidate, let exe = mainExecutable(app) else {
             print("SKIP realDeveloperIDAppIfPresent: no Developer ID app found")
             return
         }
         print("realDeveloperIDAppIfPresent used \(app)")
+        let info = SecStaticCodeInspector().inspect(path: exe)
         #expect(info.category == .developerID)
         #expect(info.teamID != nil)
     }
 
     @Test func realAppStoreAppIfPresent() {
-        let apps = ((try? FileManager.default.contentsOfDirectory(atPath: "/Applications")) ?? [])
-            .filter { $0.hasSuffix(".app") }
-            .filter { FileManager.default.fileExists(atPath: "/Applications/\($0)/Contents/_MASReceipt") }
-            .map { String($0.dropLast(4)) }
-        guard let (app, info) = firstApp(named: apps, expecting: .appStore) else {
+        let candidate = installedApps.first {
+            mainExecutable($0) != nil
+                && FileManager.default.fileExists(atPath: "\($0)/Contents/_MASReceipt")
+        }
+        guard let app = candidate, let exe = mainExecutable(app) else {
             print("SKIP realAppStoreAppIfPresent: no App Store app found")
             return
         }
         print("realAppStoreAppIfPresent used \(app)")
-        #expect(info.category == .appStore)
+        #expect(SecStaticCodeInspector().inspect(path: exe).category == .appStore)
     }
 }
