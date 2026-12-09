@@ -10,6 +10,12 @@ final class AppModel {
     let store: Store?
     let engine: MonitorEngine?
     let notifier: Notifier?
+    /// Runs the on-demand provenance checks (pkgutil, notarization) for the Details panel.
+    let provenance: ProvenanceInspector?
+
+    /// `~/Library/Application Support/MacMonitor`, where the database lives.
+    nonisolated static let dataDirectory = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/MacMonitor", isDirectory: true)
 
     var topNow: [AppEnergyRow] = []
     var unreviewedCount = 0
@@ -20,14 +26,20 @@ final class AppModel {
     var pendingOpenDashboard = false
     /// Section the dashboard should show when it opens (e.g. "flagged").
     var requestedSection: String?
+    /// Bumped after every refresh, so dashboard tabs reload their own queries on the same beat.
+    var refreshGeneration = 0
+    /// True while "Reset baseline" runs. Lives here, not in the view, so leaving the Settings tab
+    /// mid-reset cannot re-enable the button and start a second reset.
+    var resettingBaseline = false
 
     @ObservationIgnored private var visibleCount = 0
     @ObservationIgnored private var timer: Task<Void, Never>?
 
-    init(store: Store?, engine: MonitorEngine?, notifier: Notifier?) {
+    init(store: Store?, engine: MonitorEngine?, notifier: Notifier?, provenance: ProvenanceInspector? = nil) {
         self.store = store
         self.engine = engine
         self.notifier = notifier
+        self.provenance = provenance
     }
 
     // MARK: Refresh
@@ -49,6 +61,7 @@ final class AppModel {
             topNow = rows
             flags = all
             unreviewedCount = all.filter { !$0.reviewed }.count
+            refreshGeneration &+= 1
         }
     }
 
@@ -87,6 +100,19 @@ final class AppModel {
             log.error("markKnown failed: \(String(describing: error), privacy: .public)")
         }
         refresh()
+    }
+
+    /// Marks a flag reviewed without marking its subject known.
+    func dismiss(_ flag: FlagRecord) {
+        guard let store else { return }
+        Task {
+            do {
+                try await Task.detached { try store.setReviewed(flagID: flag.id) }.value
+            } catch {
+                log.error("dismiss failed: \(String(describing: error), privacy: .public)")
+            }
+            refresh()
+        }
     }
 
     func reveal(path: String) {

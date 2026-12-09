@@ -12,8 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var storeError: String?
 
     override init() {
-        let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/MacMonitor", isDirectory: true)
+        let dir = AppModel.dataDirectory
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let store = try Store(url: dir.appendingPathComponent("monitor.sqlite"))
@@ -22,12 +21,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let resolver = IdentityResolver(signature: { inspector.inspect(path: $0) },
                                             fileHash: { SecStaticCodeInspector.sha256(ofFileAt: $0) })
             let processes = LibprocProcessSource()
+            let provenance = ProvenanceInspector(processes: processes)
             let engine = MonitorEngine(
                 store: store, processes: processes, resolver: resolver,
                 scanner: PersistenceScanner(home: NSHomeDirectory()),
                 rules: AlertRules(devFolders: DevFolderMatcher(projectRoots: [], home: NSHomeDirectory())),
-                sink: notifier, provenance: ProvenanceInspector(processes: processes))
-            model = AppModel(store: store, engine: engine, notifier: notifier)
+                sink: notifier, provenance: provenance)
+            model = AppModel(store: store, engine: engine, notifier: notifier, provenance: provenance)
             notifier.model = model
         } catch {
             log.error("store open failed: \(String(describing: error), privacy: .public)")
@@ -72,8 +72,7 @@ struct MacMonitorApp: App {
         .menuBarExtraStyle(.window)
 
         Window("Mac Monitor", id: "dashboard") {
-            Text("Dashboard")
-                .frame(minWidth: 480, minHeight: 320)
+            Dashboard(model: delegate.model)
         }
     }
 }
