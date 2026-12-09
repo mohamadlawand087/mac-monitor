@@ -22,7 +22,11 @@ STEP="preflight"
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
   || die "version must look like 1.2.3 (got '${VERSION}'). Usage: scripts/release.sh <version>"
 [[ -n "${TEAM_ID:-}" ]] || die "TEAM_ID is not set (your 10-character Apple Team ID)"
+[[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] \
+  || die "TEAM_ID must be 10 uppercase letters/digits (got '${TEAM_ID}')"
 [[ -n "${GITHUB_REPO:-}" ]] || die "GITHUB_REPO is not set (e.g. owner/mac-monitor)"
+[[ "$GITHUB_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
+  || die "GITHUB_REPO must look like owner/name using only letters, digits, '.', '_' or '-' (got '${GITHUB_REPO}')"
 
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 
@@ -30,8 +34,9 @@ command -v xcodegen >/dev/null 2>&1 || die "xcodegen not found (brew install xco
 xcrun --find notarytool >/dev/null 2>&1 || die "xcrun notarytool not available (check DEVELOPER_DIR=${DEVELOPER_DIR})"
 xcrun --find stapler >/dev/null 2>&1 || die "xcrun stapler not available (check DEVELOPER_DIR=${DEVELOPER_DIR})"
 
-security find-identity -v -p codesigning | grep -q "Developer ID Application" \
-  || die "Developer ID Application certificate not found in the keychain. Create one in Xcode > Settings > Accounts > Manage Certificates, or the Apple developer portal."
+IDENTITIES="$(security find-identity -v -p codesigning)"
+[[ "$IDENTITIES" =~ Developer\ ID\ Application:.*\(${TEAM_ID}\) ]] \
+  || die "Developer ID Application certificate not found for team ${TEAM_ID}. Create one in Xcode > Settings > Accounts > Manage Certificates, or the Apple developer portal."
 
 if ! xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1; then
   cat >&2 <<MSG
@@ -80,6 +85,9 @@ xcodebuild -exportArchive -archivePath "$ARCHIVE" \
 
 STEP="codesign verify"
 codesign --verify --deep --strict --verbose=2 "$APP"
+SIGN_INFO="$(codesign -dvv "$APP" 2>&1)"
+[[ "$SIGN_INFO" =~ flags=[^$'\n']*runtime ]] || die "hardened runtime flag missing from signed app"
+[[ "$SIGN_INFO" == *"Timestamp="* ]] || die "secure timestamp missing from signed app"
 
 # ---- Notarize ----------------------------------------------------------------
 STEP="zip for notarization"
@@ -109,10 +117,11 @@ echo "sha256: $SHA256"
 STEP="render cask"
 TEMPLATE="$ROOT/packaging/mac-monitor.rb.template"
 CASK="$DIST/mac-monitor.rb"
-sed -e "s|{{VERSION}}|${VERSION}|g" \
-    -e "s|{{SHA256}}|${SHA256}|g" \
-    -e "s|{{GITHUB_REPO}}|${GITHUB_REPO}|g" \
-    "$TEMPLATE" >"$CASK"
+RENDERED="$(<"$TEMPLATE")"
+RENDERED="${RENDERED//'{{VERSION}}'/$VERSION}"
+RENDERED="${RENDERED//'{{SHA256}}'/$SHA256}"
+RENDERED="${RENDERED//'{{GITHUB_REPO}}'/$GITHUB_REPO}"
+printf '%s\n' "$RENDERED" >"$CASK"
 ! grep -q '{{' "$CASK" || die "unrendered placeholder left in $CASK"
 
 STEP="done"
