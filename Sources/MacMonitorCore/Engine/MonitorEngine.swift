@@ -35,7 +35,12 @@ public actor MonitorEngine {
     private static let topMinInterval: TimeInterval = 300
 
     private var started = false
+    /// Bumped by every start() and stop(), so a start() suspended in its baseline can tell that it
+    /// was superseded and must not launch loops.
+    private var generation: UInt64 = 0
     private var loops: [Task<Void, Never>] = []
+    /// Loop sets launched so far; for tests.
+    private(set) var loopSetsLaunched = 0
     private var watcher: FSEventsWatcher?
 
     public init(store: Store, processes: any ProcessSource, resolver: IdentityResolver, scanner: PersistenceScanner,
@@ -65,15 +70,26 @@ public actor MonitorEngine {
 
     // MARK: Lifecycle
 
-    /// Takes the baseline if it has never completed, then schedules every loop and the FSEvents watcher.
+    /// Seeds the project folders on first launch, takes the baseline if it has never completed, then
+    /// schedules every loop and the FSEvents watcher.
     public func start() async {
         guard !started else { return }
         started = true
+        generation &+= 1
+        let myGeneration = generation
+        do {
+            try ProjectRoots.seedIfUnset(store: store, home: scanner.home)
+        } catch {
+            log.error("seeding projectRoots failed: \(String(describing: error), privacy: .public)")
+        }
         reloadSettings()
         baselineComplete = (try? store.setting("baselineComplete")) == "1"
         if !baselineComplete { await runBaseline() }
-        guard started else { return }  // stop() was called during the baseline
+        // stop() ran during the baseline, possibly followed by another start() that owns the loops now.
+        guard started, generation == myGeneration else { return }
 
+        for t in loops { t.cancel() }
+        loopSetsLaunched += 1
         loops = [
             loop(every: { _ in 3 }) { await $0.execTick() },
             loop(every: { await $0.energyInterval() }) { await $0.energyTick() },
@@ -81,21 +97,19 @@ public actor MonitorEngine {
             loop(every: { _ in 3600 }) { await $0.rollup() },
         ]
 
-        let fm = FileManager.default
-        let dirs = (scanner.watchedDirectories + appDirectories).filter {
-            var isDir: ObjCBool = false
-            return fm.fileExists(atPath: $0, isDirectory: &isDir) && isDir.boolValue
-        }
-        if !dirs.isEmpty {
-            watcher = FSEventsWatcher(paths: dirs) { [weak self] in
-                guard let self else { return }
-                Task { await self.persistenceTick() }
-            }
+        // FSEvents matches by path, so folders that don't exist yet (a fresh account has no
+        // ~/Library/LaunchAgents) are watched too, and their creation is reported.
+        let dirs = (scanner.watchedDirectories + appDirectories).map(FSEventsWatcher.canonicalPath)
+        watcher?.invalidate()
+        watcher = FSEventsWatcher(paths: dirs) { [weak self] in
+            guard let self else { return }
+            Task { await self.persistenceTick() }
         }
     }
 
     public func stop() {
         started = false
+        generation &+= 1
         for t in loops { t.cancel() }
         loops = []
         watcher?.invalidate()
@@ -114,7 +128,8 @@ public actor MonitorEngine {
                     seconds = await interval(engine)
                 }
                 guard !Task.isCancelled else { return }
-                try? await Task.sleep(for: .seconds(seconds))
+                // ~10% slack (at least 0.3 s) lets the system coalesce these wakeups with others.
+                try? await Task.sleep(for: .seconds(seconds), tolerance: .seconds(max(0.3, seconds * 0.1)))
             }
         }
     }
@@ -225,8 +240,12 @@ public actor MonitorEngine {
                 let change = try store.upsertStartupItem(item, identityID: identityID, seenAt: now, baseline: false)
                 guard let d = rules.evaluate(startup: item, change: change, known: known[item.plistPath] ?? false,
                                              baselineComplete: baselineComplete) else { continue }
-                let dedupKey = d.reason == .changedStartupItem ? item.contentHash : nil
-                if let flag = try store.addFlag(reason: d.reason, title: d.title, detail: d.detail,
+                // Keyed by content for new items too: a plist removed and re-added at a flagged path with
+                // different content alerts again; the same content already flagged stays deduplicated.
+                let dedupKey = item.contentHash
+                var detail = d.detail
+                if let identityID, let origin = originLine(identityID: identityID, at: now) { detail += "\n" + origin }
+                if let flag = try store.addFlag(reason: d.reason, title: d.title, detail: detail,
                                                 identityID: nil, startupID: change.id, dedupKey: dedupKey, at: now) {
                     pending.append(flag)
                 }
@@ -292,9 +311,10 @@ public actor MonitorEngine {
             return
         }
         baselineComplete = true
+        // Identities, not app bundles: helpers, command-line tools and scripts each count once.
         let thirdParty = categories.values.filter { $0 != .apple }.count
         await sink.deliverSummary(title: "Baseline taken",
-                                  body: "\(thirdParty) third-party apps, \(items.count) startup items")
+                                  body: "\(thirdParty) third-party programs, \(items.count) startup items")
     }
 
     /// Main executables of `.app` bundles directly in the app directories, and executables
@@ -431,6 +451,22 @@ private final class FSEventsWatcher: @unchecked Sendable {
     // Both are touched only on `queue` once the stream is running.
     private var stream: FSEventStreamRef?
     private var pending: DispatchWorkItem?
+
+    /// FSEvents reports real paths, and cannot resolve symlinks in a path that doesn't exist yet,
+    /// so resolve the longest existing ancestor and append the rest.
+    static func canonicalPath(_ path: String) -> String {
+        var head = path
+        var tail: [String] = []
+        while !head.isEmpty, head != "/" {
+            if let real = realpath(head, nil) {
+                defer { free(real) }
+                return ([String(cString: real)] + tail.reversed()).joined(separator: "/")
+            }
+            tail.append((head as NSString).lastPathComponent)
+            head = (head as NSString).deletingLastPathComponent
+        }
+        return path
+    }
 
     init?(paths: [String], debounce: TimeInterval = 2, onChange: @escaping @Sendable () -> Void) {
         self.onChange = onChange

@@ -74,6 +74,20 @@ private func fakeResolver(_ categories: Locked<[String: SignatureCategory]>) -> 
         isSealedSystemFile: { _ in false })
 }
 
+/// Suspends every summary until `open()` is called, so a test can act while the baseline awaits.
+private final class GatedSink: AlertSink, @unchecked Sendable {
+    let entered = Locked(false)
+    private let gate = Locked<CheckedContinuation<Void, Never>?>(nil)
+    func deliver(_ flag: FlagRecord) async {}
+    func deliverSummary(title: String, body: String) async {
+        await withCheckedContinuation { c in
+            gate.set(c)
+            entered.set(true)
+        }
+    }
+    func open() { gate.mutate { $0?.resume(); $0 = nil } }
+}
+
 private struct Harness {
     let dir: String
     let home: String
@@ -87,7 +101,7 @@ private struct Harness {
     let now = Locked(Date(timeIntervalSince1970: 1_800_000_000))
     let engine: MonitorEngine
 
-    init() throws {
+    init(sinkOverride: (any AlertSink)? = nil) throws {
         dir = NSTemporaryDirectory() + "engine-" + UUID().uuidString
         home = dir + "/home"
         root = dir + "/root/"
@@ -101,7 +115,7 @@ private struct Harness {
         engine = MonitorEngine(
             store: store, processes: procs, resolver: fakeResolver(categories), scanner: scanner,
             rules: AlertRules(devFolders: DevFolderMatcher(projectRoots: [], home: home)),
-            sink: sink, clock: { clock.get() }, onBattery: { false },
+            sink: sinkOverride ?? sink, clock: { clock.get() }, onBattery: { false },
             appDirectories: [root + "Applications", home + "/Applications"],
             binDirectories: [dir + "/bin"], provenance: provenance)
     }
@@ -190,7 +204,7 @@ private func reading(_ pid: Int32, _ billed: UInt64) -> EnergyReading {
         let s = await h.sink.summaries
         #expect(s.count == 1)
         #expect(s.first?.title == "Baseline taken")
-        #expect(s.first?.body == "4 third-party apps, 1 startup items")
+        #expect(s.first?.body == "4 third-party programs, 1 startup items")
         let toolResolved = URL(fileURLWithPath: h.dir + "/cellar/tool").resolvingSymlinksInPath().path
         #expect(try h.count("SELECT COUNT(*) FROM identities WHERE path = '\(toolResolved)' AND known = 1") == 1)
         #expect(try h.count("SELECT COUNT(*) FROM identities WHERE path LIKE '%README'") == 0)
@@ -475,5 +489,120 @@ private func reading(_ pid: Int32, _ billed: UInt64) -> EnergyReading {
         await h.engine.execTick()
         let d = try #require(await h.sink.delivered.first)
         #expect(d.detail.split(separator: "\n", omittingEmptySubsequences: false).count == 2)
+    }
+
+    @Test func reAddedStartupItemWithNewContentAlertsAgain() async throws {
+        let h = try Harness()
+        await h.engine.runBaseline()
+        let plist = h.home + "/Library/LaunchAgents/com.re.plist"
+
+        try h.writePlist("com.re.plist", program: "/usr/local/bin/re")
+        await h.engine.persistenceTick()
+        let first = try #require(await h.sink.delivered.first)
+        // The user marks it known, as the Flagged tab does.
+        try h.store.markStartupItemKnown(id: try #require(first.subjectStartupID))
+        try h.store.setReviewed(flagID: first.id)
+
+        // Removed, then re-added at the same path with the same content: already reviewed, no new alert.
+        try FileManager.default.removeItem(atPath: plist)
+        await h.engine.persistenceTick()
+        try h.writePlist("com.re.plist", program: "/usr/local/bin/re")
+        await h.engine.persistenceTick()
+        #expect(await h.sink.delivered.count == 1)
+
+        // Removed, then re-added with different content: alerts again.
+        try FileManager.default.removeItem(atPath: plist)
+        await h.engine.persistenceTick()
+        try h.writePlist("com.re.plist", program: "/tmp/payload")
+        await h.engine.persistenceTick()
+        await h.engine.persistenceTick()
+        #expect(await h.sink.delivered.map(\.title) == ["New startup item", "New startup item"])
+    }
+
+    @Test func zeroEnergySamplesAreNotStored() async throws {
+        let h = try Harness()
+        h.procs.add(50, "/opt/idle")
+        h.procs.add(51, "/opt/busy")
+        await h.engine.runBaseline()
+
+        h.procs.readings.set([50: reading(50, 1_000), 51: reading(51, 1_000)])
+        await h.engine.energyTick()
+        h.advance(60)
+        h.procs.readings.set([50: reading(50, 1_000), 51: reading(51, 5_000)])
+        await h.engine.energyTick()
+
+        #expect(try h.count("SELECT COUNT(*) FROM samples") == 1)
+        #expect(try h.count("SELECT COUNT(*) FROM samples s JOIN identities i ON i.id = s.identity_id WHERE i.path = '/opt/busy'") == 1)
+    }
+
+    @Test func startupItemFlagIncludesProgramOrigin() async throws {
+        let h = try Harness()
+        await h.engine.runBaseline()
+        h.provenance.result.mutate {
+            $0.parentChain = [ParentLink(pid: 3, path: "/bin/zsh", name: "zsh"), ParentLink(pid: 2, path: nil, name: "Terminal")]
+        }
+        try h.writePlist("com.o.plist", program: "/usr/local/bin/o")
+        await h.engine.persistenceTick()
+
+        let d = try #require(await h.sink.delivered.first)
+        #expect(d.title == "New startup item")
+        #expect(d.detail.hasSuffix("\nStarted by Terminal → zsh"))
+        #expect(d.detail.split(separator: "\n").count == 3)
+    }
+
+    @Test func stopDuringBaselineThenRestartLaunchesOneLoopSet() async throws {
+        let gated = GatedSink()
+        let h = try Harness(sinkOverride: gated)
+        let first = Task { await h.engine.start() }
+        while !gated.entered.get() { try await Task.sleep(for: .milliseconds(5)) }
+
+        await h.engine.stop()
+        await h.engine.start()  // baseline already recorded: launches the loops at once
+        #expect(await h.engine.loopSetsLaunched == 1)
+
+        gated.open()
+        await first.value  // the first start() must not launch a second set
+        #expect(await h.engine.loopSetsLaunched == 1)
+        await h.engine.stop()
+    }
+
+    @Test func startSeedsProjectRootsBeforeBaseline() async throws {
+        let h = try Harness()
+        try FileManager.default.createDirectory(atPath: h.home + "/Developer/app/.build", withIntermediateDirectories: true)
+        await h.engine.start()
+        await h.engine.stop()
+        let json = try #require(try h.store.setting("projectRoots"))
+        #expect(try JSONDecoder().decode([String].self, from: Data(json.utf8)) == [h.home + "/Developer"])
+
+        // The seeded roots are already applied: an ad-hoc build under them is not flagged.
+        let tool = h.home + "/Developer/app/.build/tool"
+        h.categories.set([tool: .adHoc])
+        h.procs.add(85, tool)
+        await h.engine.execTick()
+        #expect(await h.sink.delivered.isEmpty)
+    }
+
+    @Test func startKeepsExplicitlyEmptyProjectRoots() async throws {
+        let h = try Harness()
+        try FileManager.default.createDirectory(atPath: h.home + "/Developer", withIntermediateDirectories: true)
+        try h.store.setSetting("projectRoots", "[]")
+        await h.engine.start()
+        await h.engine.stop()
+        #expect(try h.store.setting("projectRoots") == "[]")
+    }
+
+    @Test func launchAgentsFolderCreatedAfterStartIsWatched() async throws {
+        let h = try Harness()
+        #expect(!FileManager.default.fileExists(atPath: h.home + "/Library/LaunchAgents"))
+        await h.engine.start()
+        try await Task.sleep(for: .milliseconds(500))  // let the first scheduled scan finish
+
+        try h.writePlist("com.late.plist", program: "/usr/local/bin/late")
+        let deadline = Date().addingTimeInterval(15)
+        while await h.sink.delivered.isEmpty, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        await h.engine.stop()
+        #expect(await h.sink.delivered.map(\.title) == ["New startup item"])
     }
 }

@@ -76,9 +76,10 @@ public final class Store: @unchecked Sendable {
         let db = try SQLiteDB(path: url.path)
         let mode = try db.queryOne("PRAGMA journal_mode=WAL") { $0.text(0) }
         _ = mode
-        let check = try db.queryOne("PRAGMA integrity_check") { $0.text(0) }
+        // quick_check skips index-content verification: O(N) instead of O(N log N) at every launch.
+        let check = try db.queryOne("PRAGMA quick_check") { $0.text(0) }
         guard check == "ok" else {
-            throw StoreError(code: 9999, message: "integrity_check: \(check ?? "none")", context: "integrity_check")
+            throw StoreError(code: 9999, message: "quick_check: \(check ?? "none")", context: "quick_check")
         }
         try db.exec("PRAGMA synchronous=NORMAL")
         try migrate(db)
@@ -262,10 +263,14 @@ public final class Store: @unchecked Sendable {
 
     // MARK: Energy
 
+    /// Stores one sample per identity. Zero scores are skipped: an idle identity adds nothing to any
+    /// report, and most identities are idle in most ticks.
     public func recordEnergy(_ scores: [(identityID: Int64, score: Double)], at: Date) throws {
+        let nonZero = scores.filter { $0.score != 0 }
+        guard !nonZero.isEmpty else { return }
         try locked { db in
             try db.transaction {
-                for s in scores {
+                for s in nonZero {
                     try db.run("INSERT INTO samples (ts, identity_id, energy) VALUES (?, ?, ?)",
                                [.date(at), .int(s.identityID), .double(s.score)])
                 }
