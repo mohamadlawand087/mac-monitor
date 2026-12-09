@@ -27,6 +27,8 @@ struct EnergyNode: Identifiable, Hashable, Sendable {
     var signer: String?
     var firstSeen: Date
     var isDevBuild: Bool
+    /// Run by a startup item with KeepAlive: launchd restarts it if it is quit.
+    var keepsRestarting: Bool = false
     /// The identity the Details panel opens for this row (a group opens its main executable).
     var identityID: Int64
     var children: [EnergyNode]?
@@ -34,7 +36,8 @@ struct EnergyNode: Identifiable, Hashable, Sendable {
 
 enum EnergyNodes {
     /// Builds table rows from the store report. Groups with more than one member get children.
-    static func build(_ rows: [AppEnergyRow], matcher: DevFolderMatcher) -> [EnergyNode] {
+    static func build(_ rows: [AppEnergyRow], matcher: DevFolderMatcher,
+                      keepAliveIDs: Set<Int64> = []) -> [EnergyNode] {
         let grand = rows.reduce(0) { $0 + $1.total }
         return rows.compactMap { row -> EnergyNode? in
             guard let main = representative(row) else { return nil }
@@ -45,6 +48,7 @@ enum EnergyNodes {
                                   share: grand > 0 ? m.total / grand : 0, category: id.category,
                                   signer: id.signer, firstSeen: m.identity.firstSeen,
                                   isDevBuild: matcher.isDevBuild(id.scriptPath ?? id.path),
+                                  keepsRestarting: keepAliveIDs.contains(m.identity.id),
                                   identityID: m.identity.id, children: nil)
             }
             let mainIdentity = main.identity.identity
@@ -52,6 +56,7 @@ enum EnergyNodes {
                               category: mainIdentity.category, signer: mainIdentity.signer,
                               firstSeen: row.members.map(\.identity.firstSeen).min() ?? main.identity.firstSeen,
                               isDevBuild: members.contains(where: \.isDevBuild),
+                              keepsRestarting: members.contains(where: \.keepsRestarting),
                               identityID: main.identity.id,
                               children: members.count > 1 ? members : nil)
         }
@@ -77,6 +82,8 @@ struct EnergyTab: View {
     @State private var nodes: [EnergyNode] = []
     @State private var loaded = false
     @State private var selection: EnergyNode.ID?
+    @State private var forceQuitCandidate: EnergyNode?
+    @State private var quitMessage: String?
 
     private struct LoadKey: Hashable {
         var range: EnergyRange
@@ -140,6 +147,7 @@ struct EnergyTab: View {
                 HStack(spacing: 6) {
                     Text(Display.text(node.name)).lineLimit(1)
                     if node.isDevBuild { DevBuildTag() }
+                    if node.keepsRestarting { KeepsRestartingTag() }
                 }
             }
             TableColumn("Share") { node in
@@ -159,6 +167,30 @@ struct EnergyTab: View {
             guard let id, let node = find(id, in: nodes) else { return }
             openDetails(.identity(node.identityID))
         }
+        .contextMenu(forSelectionType: EnergyNode.ID.self) { ids in
+            if let id = ids.first, let node = find(id, in: nodes) {
+                let name = Display.text(node.name)
+                Button("Quit \(name)") { Task { quitMessage = await model.quit(identityID: node.identityID, force: false) } }
+                Button("Force Quit \(name)…") { forceQuitCandidate = node }
+                Divider()
+                Button("Show Details") { openDetails(.identity(node.identityID)) }
+            }
+        }
+        .confirmationDialog("Force quit \(Display.text(forceQuitCandidate?.name ?? ""))?",
+                            isPresented: Binding(get: { forceQuitCandidate != nil },
+                                                 set: { if !$0 { forceQuitCandidate = nil } }),
+                            presenting: forceQuitCandidate) { node in
+            Button("Force Quit", role: .destructive) {
+                Task { quitMessage = await model.quit(identityID: node.identityID, force: true) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Unsaved work in it will be lost.")
+        }
+        .alert(quitMessage ?? "", isPresented: Binding(get: { quitMessage != nil },
+                                                       set: { if !$0 { quitMessage = nil } })) {
+            Button("OK") {}
+        }
     }
 
     private func find(_ id: EnergyNode.ID, in list: [EnergyNode]) -> EnergyNode? {
@@ -176,7 +208,9 @@ struct EnergyTab: View {
             do {
                 let now = Date()
                 let rows = try store.energyReport(since: now.addingTimeInterval(-seconds), now: now)
-                return EnergyNodes.build(rows, matcher: .fromSettings(store))
+                // One query for the badge: identities run by a live KeepAlive startup item.
+                let keepAlive = Set(ProcessControl.keepAliveItems(try store.startupItems()).compactMap(\.identityID))
+                return EnergyNodes.build(rows, matcher: .fromSettings(store), keepAliveIDs: keepAlive)
             } catch {
                 log.error("energy report failed: \(String(describing: error), privacy: .public)")
                 return nil

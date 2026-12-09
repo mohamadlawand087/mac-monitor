@@ -18,6 +18,12 @@ import Testing
         #expect(normal.displayName == "tool")
     }
 
+    @Test func untrustedVersionNamedBinaryKeepsFileName() {
+        let r = resolver({ _ in SignatureInfo(category: .adHoc, teamID: nil, signingIdentifier: "com.apple.Safari", signerName: nil) },
+                         hash: { _ in "h" })
+        #expect(r.resolve(path: "/tmp/1.0", arguments: ["x"]).displayName == "1.0")
+    }
+
     @Test func developerIDKeyedBySignerNotPath() {
         let r = resolver { _ in SignatureInfo(category: .developerID, teamID: "ABC", signingIdentifier: "jq", signerName: "X") }
         let a = r.resolve(path: "/opt/homebrew/Cellar/jq/1.7/bin/jq", arguments: ["jq"])

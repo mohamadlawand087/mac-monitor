@@ -287,6 +287,20 @@ struct DevBuildTag: View {
     }
 }
 
+/// Marks programs that launchd keeps alive: quitting them only restarts them.
+struct KeepsRestartingTag: View {
+    var body: some View {
+        Label("keeps restarting", systemImage: "arrow.clockwise")
+            .labelStyle(.titleAndIcon)
+            .font(.caption2.weight(.medium))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(.orange.opacity(0.18), in: Capsule())
+            .foregroundStyle(.orange)
+            .help("A startup item keeps this running (KeepAlive). If you quit it, launchd starts it again.")
+    }
+}
+
 extension DevFolderMatcher {
     /// The matcher for the saved `projectRoots` setting. Call off the main thread.
     static func fromSettings(_ store: Store) -> DevFolderMatcher {

@@ -105,6 +105,9 @@ struct DetailsPanel: View {
     private func content(subject: DetailSubject, data: DetailData) -> some View {
         Form {
             header(data)
+            if let identity = data.identity {
+                QuitSection(model: model, identityID: identity.id)
+            }
             if let startup = data.startup {
                 startupSection(startup)
             }
@@ -347,6 +350,68 @@ struct DetailsPanel: View {
                         .font(.caption)
                 }
             }
+        }
+    }
+}
+
+/// "Running" section: what is running, the keep-alive warning, and Quit / Force Quit.
+/// Only the owner's click quits anything.
+struct QuitSection: View {
+    let model: AppModel
+    let identityID: Int64
+
+    @State private var status: QuitStatus?
+    @State private var message: String?
+    @State private var confirmForce = false
+    @State private var busy = false
+
+    var body: some View {
+        Section("Running") {
+            if let status {
+                LabeledContent("Status", value: status.runningSummary)
+                if let why = status.unavailableReason {
+                    Text(why).font(.caption).foregroundStyle(.secondary)
+                }
+                if let warning = status.keepAliveWarning {
+                    Label(warning, systemImage: "arrow.clockwise")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+                if status.canQuit {
+                    HStack {
+                        Button("Quit") { run(force: false) }
+                        Button("Force Quit…", role: .destructive) { confirmForce = true }
+                    }
+                    .disabled(busy)
+                }
+                if let message {
+                    Text(message).font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .task(id: TaskKey(id: identityID, generation: model.refreshGeneration)) {
+            status = await model.quitStatus(identityID: identityID)
+        }
+        .onChange(of: identityID) { message = nil }
+        .confirmationDialog("Force quit \(Display.text(status?.identity.displayName))?",
+                            isPresented: $confirmForce) {
+            Button("Force Quit", role: .destructive) { run(force: true) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Unsaved work in it will be lost.")
+        }
+    }
+
+    private struct TaskKey: Hashable { var id: Int64; var generation: Int }
+
+    private func run(force: Bool) {
+        busy = true
+        Task {
+            message = await model.quit(identityID: identityID, force: force)
+            try? await Task.sleep(for: .seconds(1.5))
+            status = await model.quitStatus(identityID: identityID)
+            busy = false
         }
     }
 }

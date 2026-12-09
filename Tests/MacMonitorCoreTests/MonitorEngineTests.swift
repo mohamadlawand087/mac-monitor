@@ -227,6 +227,18 @@ private func reading(_ pid: Int32, _ billed: UInt64) -> EnergyReading {
         #expect(d.first?.reason == .unsignedProcess)
     }
 
+    @Test func runningPIDsForIdentity() async throws {
+        let h = try Harness()
+        h.procs.add(10, "/opt/a")
+        h.procs.add(11, "/opt/a")
+        h.procs.add(12, "/opt/b")
+        await h.engine.runBaseline()
+        await h.engine.execTick()
+        let idA = try h.count("SELECT id FROM identities WHERE path = '/opt/a'")
+        #expect(await h.engine.runningPIDs(identityID: Int64(idA)).sorted() == [10, 11])
+        #expect(await h.engine.runningPIDs(identityID: 999_999).isEmpty)
+    }
+
     @Test func pidVanishingDuringTickIsSkipped() async throws {
         let h = try Harness()
         await h.engine.runBaseline()
