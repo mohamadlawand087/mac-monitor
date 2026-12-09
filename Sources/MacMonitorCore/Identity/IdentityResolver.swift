@@ -123,7 +123,7 @@ public struct IdentityResolver: Sendable {
                 let script = Self.canonicalize(raw)
                 let ssig = signature(script)
                 let category: SignatureCategory
-                if ssig.category.isTrustedSigner || ssig.category == .invalid {
+                if ssig.category.isTrustedSigner || ssig.category == .invalid || ssig.category == .missing {
                     category = ssig.category
                 } else {
                     category = Self.isSystemLocation(script) ? .apple : .unsigned

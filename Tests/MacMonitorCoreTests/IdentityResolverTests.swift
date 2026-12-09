@@ -139,4 +139,9 @@ import Testing
         let r = resolver { p in p == "/bin/sh" ? SignatureInfo(category: .apple, signingIdentifier: "sh") : SignatureInfo(category: .invalid) }
         #expect(r.resolve(path: "/bin/sh", arguments: ["sh", "/usr/bin/x.sh"]).category == .invalid)
     }
+
+    @Test func missingScriptStaysMissing() {
+        let r = resolver { p in p == "/bin/sh" ? SignatureInfo(category: .apple, signingIdentifier: "sh") : SignatureInfo(category: .missing) }
+        #expect(r.resolve(path: "/bin/sh", arguments: ["sh", "/usr/bin/nonexistent.sh"]).category == .missing)
+    }
 }
