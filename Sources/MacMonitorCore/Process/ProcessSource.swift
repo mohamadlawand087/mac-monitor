@@ -13,13 +13,15 @@ public struct LibprocProcessSource: ProcessSource {
     public init() {}
 
     public func allPIDs() -> [Int32] {
-        let bytes = proc_listallpids(nil, 0)
-        guard bytes > 0 else { return [] }
+        // proc_listallpids returns a count of pids, not bytes.
+        let n = proc_listallpids(nil, 0)
+        guard n > 0 else { return [] }
         // Headroom: processes may spawn between the two calls.
-        var pids = [Int32](repeating: 0, count: Int(bytes) / MemoryLayout<Int32>.size + 64)
-        let got = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<Int32>.size))
+        let slots = Int(n) + 256
+        var pids = [Int32](repeating: 0, count: slots)
+        let got = proc_listallpids(&pids, Int32(slots * MemoryLayout<Int32>.size))
         guard got > 0 else { return [] }
-        return pids.prefix(Int(got) / MemoryLayout<Int32>.size).filter { $0 > 0 }
+        return pids.prefix(Int(got)).filter { $0 > 0 }
     }
 
     public func executablePath(pid: Int32) -> String? {
@@ -59,6 +61,7 @@ public struct LibprocProcessSource: ProcessSource {
                              wakeups: info.ri_interrupt_wkups &+ info.ri_pkg_idle_wkups)
     }
 
+    /// Costs ~2 s of CPU; call only for pids whose rusage read failed.
     public func topPower() -> [Int32: Double] {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/top")

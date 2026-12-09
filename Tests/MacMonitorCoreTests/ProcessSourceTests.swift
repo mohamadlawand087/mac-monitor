@@ -24,6 +24,30 @@ struct ProcessSourceTests {
         #expect(src.arguments(pid: p.processIdentifier) == nil)
     }
 
+    @Test func listsMostProcesses() throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/ps")
+        p.arguments = ["-A", "-o", "pid="]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        try p.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        let psCount = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).count
+        let mine = LibprocProcessSource().allPIDs().count
+        #expect(abs(Double(mine) - Double(psCount)) <= Double(psCount) * 0.1)
+        print("pid counts: allPIDs=\(mine) ps=\(psCount)")
+    }
+
+    @Test func includesSpawnedChild() throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        p.arguments = ["5"]
+        try p.run()
+        defer { p.terminate() }
+        #expect(LibprocProcessSource().allPIDs().contains(p.processIdentifier))
+    }
+
     @Test func topPowerReturnsWithoutCrash() {
         let r = LibprocProcessSource().topPower()
         #expect(!r.isEmpty)
