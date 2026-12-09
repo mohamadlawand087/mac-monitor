@@ -26,8 +26,12 @@ public actor MonitorEngine {
     private var baselineComplete: Bool
     private var pidIdentity: [Int32: Int64] = [:]
     private var pidPath: [Int32: String] = [:]
+    private var pidStart: [Int32: UInt64] = [:]
+    private var pidArgs: [Int32: [String]] = [:]  // interpreters only
     private var lastReadings: [Int32: EnergyReading] = [:]
     private var lastEnergyTick: Date?
+    private var lastTopRun: Date?
+    private static let topMinInterval: TimeInterval = 300
 
     private var started = false
     private var loops: [Task<Void, Never>] = []
@@ -62,6 +66,7 @@ public actor MonitorEngine {
     public func start() async {
         guard !started else { return }
         started = true
+        reloadSettings()
         baselineComplete = (try? store.setting("baselineComplete")) == "1"
         if !baselineComplete { await runBaseline() }
         guard started else { return }  // stop() was called during the baseline
@@ -144,8 +149,8 @@ public actor MonitorEngine {
             // A nil path means the pid vanished or is unreadable: leave it unmapped so a later tick retries.
             guard let path = processes.executablePath(pid: pid) else { continue }
             if pidIdentity[pid] != nil {
-                if pidPath[pid] == path { continue }
-                forget(pid)  // pid reused by a different executable
+                if !isStale(pid: pid, path: path) { continue }
+                forget(pid)  // pid reused, or the same binary now runs something else
             }
             do {
                 let rec = try trackProcess(pid: pid, path: path, at: now, baseline: false)
@@ -176,8 +181,10 @@ public actor MonitorEngine {
         guard let lastTick else { return }  // first tick only records readings
 
         var fallback: [Int32: Double] = [:]
-        if !failed.isEmpty {
-            // top costs ~2 s; keep it off the actor.
+        // Root daemons always fail rusage, so throttle top (~2 s of CPU) to once per 5 minutes.
+        if !failed.isEmpty, lastTopRun.map({ now.timeIntervalSince($0) >= Self.topMinInterval }) ?? true {
+            lastTopRun = now
+            // Keep it off the actor.
             let source = processes
             let all = await Task.detached { source.topPower() }.value
             for pid in failed { if let p = all[pid] { fallback[pid] = p } }
@@ -321,14 +328,35 @@ public actor MonitorEngine {
     private func forget(_ pid: Int32) {
         pidIdentity[pid] = nil
         pidPath[pid] = nil
+        pidStart[pid] = nil
+        pidArgs[pid] = nil
         lastReadings[pid] = nil
     }
 
+    private static func isInterpreter(_ path: String) -> Bool {
+        IdentityResolver.isInterpreter((path as NSString).lastPathComponent)
+    }
+
+    /// True when a mapped pid no longer runs what it was resolved as: a different executable path,
+    /// a different start time (pid reuse), or, for interpreters, different arguments (a new script).
+    private func isStale(pid: Int32, path: String) -> Bool {
+        if pidPath[pid] != path { return true }
+        if let start = processes.startTime(pid: pid) {
+            if let cached = pidStart[pid], cached != start { return true }
+            pidStart[pid] = start
+        }
+        if Self.isInterpreter(path), let args = processes.arguments(pid: pid), args != pidArgs[pid] { return true }
+        return false
+    }
+
     private func trackProcess(pid: Int32, path: String, at now: Date, baseline: Bool) throws -> IdentityRecord {
-        let args = processes.arguments(pid: pid) ?? [path]
-        let rec = try upsert(resolver.resolve(path: path, arguments: args), at: now, baseline: baseline)
+        let start = processes.startTime(pid: pid)
+        let rawArgs = processes.arguments(pid: pid)
+        let rec = try upsert(resolver.resolve(path: path, arguments: rawArgs ?? [path]), at: now, baseline: baseline)
         pidIdentity[pid] = rec.id
         pidPath[pid] = path
+        pidStart[pid] = start
+        if Self.isInterpreter(path) { pidArgs[pid] = rawArgs }
         return rec
     }
 

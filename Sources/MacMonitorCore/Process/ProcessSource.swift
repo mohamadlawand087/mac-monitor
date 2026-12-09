@@ -6,6 +6,8 @@ public protocol ProcessSource: Sendable {
     func executablePath(pid: Int32) -> String?
     func arguments(pid: Int32) -> [String]?
     func energy(pid: Int32) -> EnergyReading?
+    /// Process start time in microseconds since 1970, or nil when the pid is gone or unreadable.
+    func startTime(pid: Int32) -> UInt64?
     func topPower() -> [Int32: Double]
 }
 
@@ -59,6 +61,13 @@ public struct LibprocProcessSource: ProcessSource {
         return EnergyReading(pid: pid, billedEnergy: info.ri_billed_energy,
                              cpuTimeNs: ns,
                              wakeups: info.ri_interrupt_wkups &+ info.ri_pkg_idle_wkups)
+    }
+
+    public func startTime(pid: Int32) -> UInt64? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return info.pbi_start_tvsec &* 1_000_000 &+ info.pbi_start_tvusec
     }
 
     /// Costs ~2 s of CPU; call only for pids whose rusage read failed.

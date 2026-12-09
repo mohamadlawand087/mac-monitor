@@ -12,6 +12,14 @@ struct ProcessSourceTests {
         #expect(src.arguments(pid: me)?.isEmpty == false)
     }
 
+    @Test func startTimeOfOwnProcess() throws {
+        let start = try #require(LibprocProcessSource().startTime(pid: getpid()))
+        let nowMicros = UInt64(Date().timeIntervalSince1970 * 1_000_000)
+        #expect(start > 0)
+        #expect(start < nowMicros)
+        #expect(LibprocProcessSource().startTime(pid: getpid()) == start)
+    }
+
     @Test func skipsProcessThatExitsBetweenListAndLookup() throws {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sleep")
@@ -22,6 +30,7 @@ struct ProcessSourceTests {
         #expect(src.executablePath(pid: p.processIdentifier) == nil)
         #expect(src.energy(pid: p.processIdentifier) == nil)
         #expect(src.arguments(pid: p.processIdentifier) == nil)
+        #expect(src.startTime(pid: p.processIdentifier) == nil)
     }
 
     @Test func listsMostProcesses() throws {

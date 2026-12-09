@@ -19,6 +19,7 @@ private final class FakeProcessSource: ProcessSource, @unchecked Sendable {
     let readings = Locked<[Int32: EnergyReading?]>([:])
     let topPowerTable = Locked<[Int32: Double]>([:])
     let topCalls = Locked(0)
+    let starts = Locked<[Int32: UInt64]>([:])
 
     func add(_ pid: Int32, _ path: String?) { paths.mutate { $0[pid] = .some(path) } }
     func remove(_ pid: Int32) { _ = paths.mutate { $0.removeValue(forKey: pid) } }
@@ -29,6 +30,7 @@ private final class FakeProcessSource: ProcessSource, @unchecked Sendable {
         args.get()[pid] ?? (executablePath(pid: pid).map { [$0] })
     }
     func energy(pid: Int32) -> EnergyReading? { readings.get()[pid] ?? nil }
+    func startTime(pid: Int32) -> UInt64? { paths.get()[pid] == nil ? nil : (starts.get()[pid] ?? 1) }
     func topPower() -> [Int32: Double] { topCalls.mutate { $0 += 1 }; return topPowerTable.get() }
 }
 
@@ -306,6 +308,73 @@ private func reading(_ pid: Int32, _ billed: UInt64) -> EnergyReading {
         await h.engine.stop()
         #expect(await h.sink.summaries.count == 1)
         #expect(try h.store.setting("baselineComplete") == "1")
+    }
+
+    @Test func startAppliesSavedProjectRoots() async throws {
+        let h = try Harness()
+        let root = h.dir + "/projects"
+        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        try h.store.setSetting("projectRoots", "[\"\(root)\"]")
+        await h.engine.runBaseline()
+        await h.engine.start()
+        await h.engine.stop()
+
+        let tool = root + "/x/.build/tool"
+        h.categories.set([tool: .adHoc])
+        h.procs.add(85, tool)
+        await h.engine.execTick()
+        #expect(await h.sink.delivered.isEmpty)
+    }
+
+    @Test func sameInterpreterNewScriptReResolves() async throws {
+        let h = try Harness()
+        h.categories.set(["/bin/bash": .apple, "/tmp/evil.sh": .unsigned, "/private/tmp/evil.sh": .unsigned])
+        h.procs.add(90, "/bin/bash")
+        h.procs.args.set([90: ["bash"]])
+        await h.engine.runBaseline()
+        await h.engine.execTick()
+        #expect(await h.sink.delivered.isEmpty)
+
+        // Same pid, same path: the shell exec'd a script.
+        h.procs.args.set([90: ["bash", "/tmp/evil.sh"]])
+        await h.engine.execTick()
+        await h.engine.execTick()
+        #expect(await h.sink.delivered.map(\.title) == ["Unsigned program running"])
+    }
+
+    @Test func pidReuseSameBinaryDetectedByStartTime() async throws {
+        let h = try Harness()
+        h.procs.add(95, "/opt/shared")
+        h.procs.starts.set([95: 100])
+        await h.engine.runBaseline()
+        let first = try h.count("SELECT COUNT(*) FROM identities WHERE path = '/opt/shared'")
+        #expect(first == 1)
+
+        // The binary's file hash changes between runs (e.g. rebuilt); same path, new process.
+        h.categories.set(["/opt/shared": .unsigned])
+        h.procs.starts.set([95: 200])
+        await h.engine.execTick()
+        #expect(await h.sink.delivered.map(\.title) == ["Unsigned program running"])
+
+        // Same start time again: no further resolution, no further alert.
+        await h.engine.execTick()
+        #expect(await h.sink.delivered.count == 1)
+    }
+
+    @Test func topPowerThrottledTo5Minutes() async throws {
+        let h = try Harness()
+        h.procs.add(60, "/opt/a")
+        h.procs.add(61, "/opt/b")  // rusage always fails for this one
+        await h.engine.runBaseline()
+
+        var calls: [Int] = []
+        for (i, t) in [0.0, 60, 120, 360].enumerated() {
+            if i > 0 { h.advance(t - [0.0, 60, 120, 360][i - 1]) }
+            h.procs.readings.set([60: reading(60, UInt64(i + 1))])
+            await h.engine.energyTick()
+            calls.append(h.procs.topCalls.get())
+        }
+        #expect(calls == [0, 1, 1, 2])
     }
 
     @Test func reloadSettingsUsesProjectRoots() async throws {
