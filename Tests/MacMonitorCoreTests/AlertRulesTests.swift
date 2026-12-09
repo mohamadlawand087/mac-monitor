@@ -98,3 +98,23 @@ private func item(program: String? = "/usr/local/bin/x") -> StartupItem {
     #expect(d?.reason == .newStartupItem)
     #expect(d?.detail.contains("(unreadable)") == true)
 }
+
+@Test func detailSanitizesNewlines() {
+    let r = IdentityRecord(id: 1,
+        identity: Identity(key: "k", kind: .signed, displayName: "evil\nApple Safe", path: "/tmp/foo", category: .adHoc),
+        firstSeen: Date(), known: false, baseline: false, isNew: true)
+    #expect(rules.evaluate(process: r, baselineComplete: true)?.detail == "evil?Apple Safe\n/tmp/foo")
+}
+
+@Test func detailSanitizesBidi() {
+    let d = rules.evaluate(process: rec(.adHoc, path: "/tmp/a\u{202E}fdp.exe"), baselineComplete: true)
+    #expect(d?.detail == "Foo\n/tmp/a?fdp.exe")
+}
+
+@Test func sanitizeStartupFieldsAndHelper() {
+    let it = StartupItem(plistPath: "/L/x\r.plist", label: "x", program: "/bin/a\u{2028}b\u{2067}c\u{200F}",
+                         arguments: [], runAtLoad: true, keepAlive: false, contentHash: "h")
+    #expect(rules.evaluate(startup: it, change: .new(id: 1), known: false, baselineComplete: true)?.detail
+            == "/L/x?.plist\n/bin/a?b?c?")
+    #expect(AlertRules.sanitize("a\tb café 日本") == "a?b café 日本")
+}

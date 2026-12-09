@@ -154,33 +154,40 @@ public struct IdentityResolver: Sendable {
         if Self.isInterpreter(base) {
             let rest = Array(arguments.dropFirst())
             let invocation = Self.parseInvocation(base: base, rest: rest)
+            // The binary actually executing is `path`: an untrusted one must not launder a trusted
+            // script identity. invalid/missing propagate; any other untrusted category floors to .unsigned.
+            let floor: (SignatureCategory) -> SignatureCategory = { cat in
+                if sig.category.isTrustedSigner { return cat }
+                if sig.category == .invalid || sig.category == .missing { return sig.category }
+                return cat.isTrustedSigner ? .unsigned : cat
+            }
             switch invocation {
             case .inline(let command, let flag):
                 return Identity(
                     key: "script:" + path + ":inline:" + Self.sha256(command),
                     kind: .script,
                     displayName: "\(base) \(flag) \(command.prefix(60))",
-                    path: path, scriptPath: nil, category: sig.category,
+                    path: path, scriptPath: nil, category: floor(sig.category),
                     teamID: sig.teamID, signer: sig.signerName, appBundlePath: bundle)
             case .module(let mod):
                 // Residual risk accepted: no cwd/PYTHONPATH available, so a shadowing module shares this key.
                 return Identity(
                     key: "script:" + path + ":module:" + mod, kind: .script,
                     displayName: "\(base) -m \(mod)", path: path, scriptPath: nil,
-                    category: .unsigned, appBundlePath: bundle)
+                    category: floor(.unsigned), appBundlePath: bundle)
             case .failClosed:
                 return Identity(
                     key: "script:" + path + ":argv:" + Self.sha256(rest.joined(separator: "\u{0}")),
                     kind: .script,
                     displayName: "\(base) \(rest.joined(separator: " ").prefix(60))",
-                    path: path, scriptPath: nil, category: .unsigned, appBundlePath: bundle)
+                    path: path, scriptPath: nil, category: floor(.unsigned), appBundlePath: bundle)
             case .script(let raw), .rcfile(let raw):
                 // Relative paths would resolve against the monitor's cwd, not the target's: never probe them.
                 guard raw.hasPrefix("/") else {
                     return Identity(
                         key: "script:" + path + ":" + raw, kind: .script,
                         displayName: "\(base) \((raw as NSString).lastPathComponent)",
-                        path: path, scriptPath: raw, category: .unsigned, appBundlePath: bundle)
+                        path: path, scriptPath: raw, category: floor(.unsigned), appBundlePath: bundle)
                 }
                 let script = Self.canonicalize(raw)
                 let ssig = signature(script)
@@ -196,7 +203,7 @@ public struct IdentityResolver: Sendable {
                 return Identity(
                     key: key, kind: .script,
                     displayName: "\(base) \((script as NSString).lastPathComponent)",
-                    path: path, scriptPath: script, category: category,
+                    path: path, scriptPath: script, category: floor(category),
                     teamID: ssig.teamID, signer: ssig.signerName, appBundlePath: bundle)
             case .none:
                 break

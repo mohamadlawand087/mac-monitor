@@ -40,7 +40,7 @@ import Testing
     }
 
     @Test func systemScriptIsApple() {
-        let r = resolver({ _ in SignatureInfo(category: .unsigned, teamID: nil, signingIdentifier: nil, signerName: nil) },
+        let r = resolver({ $0 == "/bin/sh" ? SignatureInfo(category: .apple, signingIdentifier: "com.apple.sh") : SignatureInfo(category: .unsigned) },
                          sealed: { $0.hasPrefix("/usr/libexec/") })
         let i = r.resolve(path: "/bin/sh", arguments: ["sh", "/usr/libexec/foo.sh"])
         #expect(i.category == .apple)
@@ -161,7 +161,7 @@ import Testing
     }
 
     @Test func sealedSystemScriptIsApple() {
-        let r = resolver({ _ in Self.unsigned }, sealed: { $0 == "/usr/bin/x.sh" })
+        let r = resolver({ $0 == "/bin/sh" ? SignatureInfo(category: .apple, signingIdentifier: "com.apple.sh") : Self.unsigned }, sealed: { $0 == "/usr/bin/x.sh" })
         #expect(r.resolve(path: "/bin/sh", arguments: ["sh", "/usr/bin/x.sh"]).category == .apple)
     }
 
@@ -283,4 +283,64 @@ import Testing
         #expect(i.key.hasPrefix("script:/bin/sh:argv:"))
         #expect(i.category == .unsigned)
     }
+
+    // MARK: R7b interpreter floor
+
+    @Test func untrustedInterpreterCannotLaunderSealedScript() {
+        let r = resolver({ p in
+            p == "/tmp/x/bash" ? SignatureInfo(category: .adHoc) : SignatureInfo(category: .unsigned)
+        }, sealed: { $0 == "/usr/bin/foo.sh" })
+        let i = r.resolve(path: "/tmp/x/bash", arguments: ["bash", "/usr/bin/foo.sh"])
+        #expect(i.category == .unsigned)
+    }
+
+    @Test func untrustedInterpreterInlineIsUnsigned() {
+        let r = resolver { _ in SignatureInfo(category: .unsigned) }
+        let i = r.resolve(path: "/tmp/x/sh", arguments: ["sh", "-c", "id"])
+        #expect(i.category == .unsigned)
+    }
+
+    @Test func untrustedInterpreterFloorsModuleRcfileArgv() {
+        let r = resolver({ p in
+            p == "/tmp/x/python3" || p == "/tmp/x/bash" ? SignatureInfo(category: .adHoc) : SignatureInfo(category: .apple)
+        }, sealed: { _ in true })
+        #expect(r.resolve(path: "/tmp/x/python3", arguments: ["python3", "-m", "http.server"]).category == .unsigned)
+        #expect(r.resolve(path: "/tmp/x/python3", arguments: ["python3", "--weird"]).category == .unsigned)
+        #expect(r.resolve(path: "/tmp/x/bash", arguments: ["bash", "--rcfile", "/usr/bin/rc"]).category == .unsigned)
+    }
+
+    @Test func missingInterpreterPropagates() {
+        let r = resolver({ p in
+            p == "/tmp/x/bash" ? SignatureInfo(category: .missing) : SignatureInfo(category: .apple)
+        }, sealed: { _ in true })
+        #expect(r.resolve(path: "/tmp/x/bash", arguments: ["bash", "/usr/bin/foo.sh"]).category == .missing)
+        #expect(r.resolve(path: "/tmp/x/bash", arguments: ["bash", "-c", "id"]).category == .missing)
+    }
+
+    @Test func invalidInterpreterPropagates() {
+        let r = resolver({ _ in SignatureInfo(category: .invalid) }, sealed: { _ in true })
+        #expect(r.resolve(path: "/tmp/x/bash", arguments: ["bash", "/usr/bin/foo.sh"]).category == .invalid)
+    }
+
+    @Test func appleInterpreterSealedScriptStillApple() {
+        let r = resolver({ p in
+            p == "/bin/bash" ? SignatureInfo(category: .apple, signingIdentifier: "com.apple.bash") : SignatureInfo(category: .unsigned)
+        }, sealed: { $0 == "/usr/bin/foo.sh" })
+        #expect(r.resolve(path: "/bin/bash", arguments: ["bash", "/usr/bin/foo.sh"]).category == .apple)
+    }
+
+    @Test func relativeScriptNeverProbedWithUntrustedInterpreter() {
+        let probed = Probed()
+        let r = resolver({ p in probed.add(p); return SignatureInfo(category: .unsigned) })
+        let i = r.resolve(path: "/tmp/x/bash", arguments: ["bash", "rel.sh"])
+        #expect(i.category == .unsigned)
+        #expect(!probed.values.contains("rel.sh"))
+    }
+}
+
+private final class Probed: @unchecked Sendable {
+    private let lock = NSLock()
+    private var v: [String] = []
+    func add(_ s: String) { lock.lock(); v.append(s); lock.unlock() }
+    var values: [String] { lock.lock(); defer { lock.unlock() }; return v }
 }
