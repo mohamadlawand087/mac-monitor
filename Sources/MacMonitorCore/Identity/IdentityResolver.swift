@@ -164,10 +164,12 @@ public struct IdentityResolver: Sendable {
             switch invocation {
             case .inline(let command, let flag):
                 let category = floor(sig.category)
-                // A trusted interpreter's inline commands share one identity: keying each command
+                // An Apple interpreter's inline commands share one identity: keying each command
                 // separately would mint a new identity (and a row, and a provenance capture) for every
-                // `sh -c` a build tool or app spawns. Untrusted interpreters stay per command.
-                if category.isTrustedSigner {
+                // `sh -c` a build tool or app spawns, and Apple identities never alert anyway. Every other
+                // interpreter stays per command: a new Developer ID or App Store identity alerts, so
+                // collapsing those would let every payload after the first run silently.
+                if category == .apple {
                     return Identity(
                         key: "script:" + path + ":inline", kind: .script,
                         displayName: "\(base) (inline command)",

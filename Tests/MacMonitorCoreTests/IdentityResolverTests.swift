@@ -56,14 +56,32 @@ import Testing
         #expect(i.category == .apple)
     }
 
-    @Test func inlineCommandsOfTrustedInterpreterShareOneIdentity() {
+    @Test func inlineCommandsOfAppleInterpreterShareOneIdentity() {
+        let r = resolver { _ in Self.sh }
+        let a = r.resolve(path: "/bin/zsh", arguments: ["zsh", "-c", "echo 1"])
+        let b = r.resolve(path: "/bin/zsh", arguments: ["zsh", "-c", "echo 2"])
+        #expect(a.key == "script:/bin/zsh:inline")
+        #expect(a.key == b.key)
+        #expect(a.displayName == "zsh (inline command)")
+        #expect(a.category == .apple)
+    }
+
+    /// A Developer ID or App Store interpreter's new identities alert, so each payload must stay its own identity.
+    @Test func inlineCommandsOfDeveloperIDInterpreterStayPerCommand() {
         let r = resolver { _ in SignatureInfo(category: .developerID, teamID: "T", signingIdentifier: "node") }
         let a = r.resolve(path: "/usr/local/bin/node", arguments: ["node", "-e", "console.log(1)"])
         let b = r.resolve(path: "/usr/local/bin/node", arguments: ["node", "-e", "console.log(2)"])
-        #expect(a.key == "script:/usr/local/bin/node:inline")
-        #expect(a.key == b.key)
-        #expect(a.displayName == "node (inline command)")
+        #expect(a.key.hasPrefix("script:/usr/local/bin/node:inline:"))
+        #expect(b.key.hasPrefix("script:/usr/local/bin/node:inline:"))
+        #expect(a.key != b.key)
         #expect(a.category == .developerID)
+    }
+
+    @Test func inlineCommandsOfAppStoreInterpreterStayPerCommand() {
+        let r = resolver { _ in SignatureInfo(category: .appStore, teamID: "T", signingIdentifier: "py") }
+        let a = r.resolve(path: "/Applications/X.app/Contents/MacOS/python3", arguments: ["python3", "-c", "1"])
+        let b = r.resolve(path: "/Applications/X.app/Contents/MacOS/python3", arguments: ["python3", "-c", "2"])
+        #expect(a.key != b.key)
     }
 
     @Test func inlineCommandsOfUntrustedInterpreterStayPerCommand() {
