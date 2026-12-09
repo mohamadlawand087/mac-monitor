@@ -17,7 +17,6 @@ struct SettingsTab: View {
     @State private var saveError: String?
 
     private static let intervals: [Int] = [30, 120, 300]
-    private static let suggestedRoots = ["~/Developer", "~/Projects", "~/Desktop/work"]
 
     var body: some View {
         Form {
@@ -86,8 +85,8 @@ struct SettingsTab: View {
                 }
                 HStack {
                     Button("Reset baseline…") { confirmReset = true }
-                        .disabled(model.resettingBaseline || model.engine == nil)
-                    if model.resettingBaseline {
+                        .disabled(model.resettingBaseline || model.engine == nil || !model.baselineComplete)
+                    if model.resettingBaseline || (model.engine != nil && !model.baselineComplete) {
                         ProgressView().controlSize(.small)
                         Text("Taking a new baseline…").foregroundStyle(.secondary)
                     }
@@ -108,11 +107,7 @@ struct SettingsTab: View {
     }
 
     private var suggestions: [String] {
-        Self.suggestedRoots.map { ($0 as NSString).expandingTildeInPath }.filter { path in
-            var isDir: ObjCBool = false
-            return !roots.contains(path)
-                && FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
-        }
+        ProjectRoots.existingSuggestions(home: NSHomeDirectory()).filter { !roots.contains($0) }
     }
 
     // MARK: Load
@@ -192,12 +187,14 @@ struct SettingsTab: View {
     // MARK: Reset baseline
 
     private func resetBaseline() {
-        guard !model.resettingBaseline, let engine = model.engine, let store = model.store else { return }
+        guard !model.resettingBaseline, model.baselineComplete, let engine = model.engine,
+              let store = model.store else { return }
         model.resettingBaseline = true
         Task {
             await engine.stop()
             do {
                 try await Task.detached { try store.setSetting("baselineComplete", nil) }.value
+                model.baselineComplete = false
                 saveError = nil
             } catch {
                 saveError = "Could not clear the baseline: \(error.localizedDescription)"

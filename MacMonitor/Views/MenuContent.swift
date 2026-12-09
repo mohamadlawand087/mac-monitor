@@ -35,8 +35,7 @@ struct MenuContent: View {
         }
         .padding(12)
         .frame(width: 280)
-        .onAppear { model.viewAppeared() }
-        .onDisappear { model.viewDisappeared() }
+        .onAppear { model.refresh() }
     }
 }
 

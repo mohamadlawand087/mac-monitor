@@ -18,8 +18,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let store = try Store(url: dir.appendingPathComponent("monitor.sqlite"))
             let notifier = Notifier(store: store)
             let inspector = SecStaticCodeInspector()
+            let hasher = CachedFileHasher()
             let resolver = IdentityResolver(signature: { inspector.inspect(path: $0) },
-                                            fileHash: { SecStaticCodeInspector.sha256(ofFileAt: $0) })
+                                            fileHash: { hasher.hash(path: $0) })
             let processes = LibprocProcessSource()
             let provenance = ProvenanceInspector(processes: processes)
             let engine = MonitorEngine(

@@ -31,8 +31,10 @@ final class AppModel {
     /// True while "Reset baseline" runs. Lives here, not in the view, so leaving the Settings tab
     /// mid-reset cannot re-enable the button and start a second reset.
     var resettingBaseline = false
+    /// Mirrors the `baselineComplete` setting; "Reset baseline" stays disabled until it is set.
+    var baselineComplete = false
 
-    @ObservationIgnored private var visibleCount = 0
+    @ObservationIgnored private var dashboardVisible = false
     @ObservationIgnored private var timer: Task<Void, Never>?
 
     init(store: Store?, engine: MonitorEngine?, notifier: Notifier?, provenance: ProvenanceInspector? = nil) {
@@ -47,44 +49,44 @@ final class AppModel {
     func refresh() {
         guard let store else { return }
         Task {
-            let result = await Task.detached { () -> ([AppEnergyRow], [FlagRecord])? in
+            let result = await Task.detached { () -> ([AppEnergyRow], [FlagRecord], Bool)? in
                 do {
                     let now = Date()
                     let rows = try store.energyReport(since: now.addingTimeInterval(-3600), now: now)
-                    return (Array(rows.prefix(5)), try store.flags(includeReviewed: true))
+                    return (Array(rows.prefix(5)), try store.flags(includeReviewed: true),
+                            try store.setting("baselineComplete") == "1")
                 } catch {
                     log.error("refresh failed: \(String(describing: error), privacy: .public)")
                     return nil
                 }
             }.value
-            guard let (rows, all) = result else { return }
+            guard let (rows, all, baselineDone) = result else { return }
             topNow = rows
+            baselineComplete = baselineDone
             flags = all
             unreviewedCount = all.filter { !$0.reviewed }.count
             refreshGeneration &+= 1
         }
     }
 
-    // MARK: Visibility-driven timer
+    // MARK: Dashboard-driven timer
 
-    func viewAppeared() {
-        visibleCount += 1
+    /// The menu has no timer: it refreshes when it opens and whenever the engine delivers a flag.
+    /// Only the dashboard refreshes every 15 s, and only while its window is on screen, driven by
+    /// the window's own notifications (close, occlusion, minimise) rather than view lifecycle.
+    func setDashboardVisible(_ visible: Bool) {
+        guard visible != dashboardVisible else { return }
+        dashboardVisible = visible
+        timer?.cancel()
+        timer = nil
+        guard visible else { return }
         refresh()
-        guard timer == nil else { return }
         timer = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(15))
+                try? await Task.sleep(for: .seconds(15), tolerance: .seconds(1.5))
                 guard !Task.isCancelled else { return }
                 self?.refresh()
             }
-        }
-    }
-
-    func viewDisappeared() {
-        visibleCount = max(0, visibleCount - 1)
-        if visibleCount == 0 {
-            timer?.cancel()
-            timer = nil
         }
     }
 

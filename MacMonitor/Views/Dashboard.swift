@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import MacMonitorCore
 
 enum DashboardSection: String, CaseIterable, Identifiable {
@@ -63,11 +64,8 @@ struct Dashboard: View {
                 }
         }
         .frame(minWidth: 960, minHeight: 580)
-        .onAppear {
-            model.viewAppeared()
-            applyRequestedSection()
-        }
-        .onDisappear { model.viewDisappeared() }
+        .background(WindowVisibilityObserver { model.setDashboardVisible($0) })
+        .onAppear { applyRequestedSection() }
         .onChange(of: model.requestedSection) { applyRequestedSection() }
     }
 
@@ -89,6 +87,72 @@ struct Dashboard: View {
         guard let raw = model.requestedSection else { return }
         if let s = DashboardSection(rawValue: raw) { section = s }
         model.requestedSection = nil
+    }
+}
+
+/// Reports whether the hosting window is on screen: shown, not minimised, and not fully covered.
+/// SwiftUI's onAppear/onDisappear don't fire reliably when a window is closed or hidden, so this
+/// listens to the NSWindow itself.
+struct WindowVisibilityObserver: NSViewRepresentable {
+    let onChange: @MainActor (Bool) -> Void
+
+    func makeNSView(context: Context) -> ObserverView { ObserverView(onChange: onChange) }
+    func updateNSView(_ view: ObserverView, context: Context) { view.onChange = onChange }
+    static func dismantleNSView(_ view: ObserverView, coordinator: ()) { view.detach() }
+
+    final class ObserverView: NSView {
+        var onChange: @MainActor (Bool) -> Void
+        private var tokens: [NSObjectProtocol] = []
+
+        init(onChange: @escaping @MainActor (Bool) -> Void) {
+            self.onChange = onChange
+            super.init(frame: .zero)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            removeObservers()
+            guard let window else {
+                onChange(false)
+                return
+            }
+            let center = NotificationCenter.default
+            let recheck: [Notification.Name] = [NSWindow.didChangeOcclusionStateNotification,
+                                                NSWindow.didBecomeKeyNotification,
+                                                NSWindow.didMiniaturizeNotification,
+                                                NSWindow.didDeminiaturizeNotification]
+            for name in recheck {
+                tokens.append(center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.report() }
+                })
+            }
+            tokens.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window,
+                                             queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.onChange(false) }
+            })
+            report()
+        }
+
+        func detach() {
+            removeObservers()
+            onChange(false)
+        }
+
+        private func report() {
+            guard let window else {
+                onChange(false)
+                return
+            }
+            onChange(window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible))
+        }
+
+        private func removeObservers() {
+            for t in tokens { NotificationCenter.default.removeObserver(t) }
+            tokens = []
+        }
     }
 }
 
