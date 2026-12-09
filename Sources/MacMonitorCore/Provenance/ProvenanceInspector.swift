@@ -219,27 +219,18 @@ public final class ProvenanceInspector: ProvenanceSource, @unchecked Sendable {
                                   bundleID: bundleID, bundleVersion: bundleVersion)
     }
 
-    /// Checks the `notarized` requirement locally: no revocation or network flags.
-    /// Unsigned or failing → false; Apple platform code (never notarized) or anything we cannot evaluate → nil.
+    /// Checks the `notarized` requirement with `kSecCSNoNetworkAccess`, so no online ticket lookup.
+    /// True when confirmed locally; otherwise nil ("not confirmed locally"), never false: a local miss
+    /// cannot tell an un-notarized program from one whose ticket simply isn't on this Mac.
     static func notarized(_ path: String) -> Bool? {
         guard FileManager.default.fileExists(atPath: path) else { return nil }
         var code: SecStaticCode?
         let created = SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &code)
-        if created == errSecCSUnsigned { return false }
         guard created == errSecSuccess, let code else { return nil }
         var req: SecRequirement?
         guard SecRequirementCreateWithString("notarized" as CFString, [], &req) == errSecSuccess, let req else { return nil }
-        let status = SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSCheckAllArchitectures), req)
-        switch status {
-        case errSecSuccess: return true
-        case errSecCSReqFailed:
-            var apple: SecRequirement?
-            if SecRequirementCreateWithString("anchor apple" as CFString, [], &apple) == errSecSuccess, let apple,
-               SecStaticCodeCheckValidity(code, [], apple) == errSecSuccess { return nil }
-            return false
-        case errSecCSUnsigned: return false
-        default: return nil
-        }
+        let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | SecCSFlags.noNetworkAccess.rawValue)
+        return SecStaticCodeCheckValidity(code, flags, req) == errSecSuccess ? true : nil
     }
 
     /// First `pkgid:` block of `pkgutil --file-info` output.

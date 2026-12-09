@@ -60,7 +60,7 @@ public final class SecStaticCodeInspector: @unchecked Sendable {
         guard createStatus == errSecSuccess, let code else { return invalid }
 
         let validity = SecStaticCodeCheckValidity(
-            code, SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate), nil)
+            code, SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate | SecCSFlags.noNetworkAccess.rawValue), nil)
         if validity == errSecCSUnsigned { return (SignatureInfo(category: .unsigned), true) }
 
         var infoRef: CFDictionary?
@@ -103,7 +103,7 @@ public final class SecStaticCodeInspector: @unchecked Sendable {
         var req: SecRequirement?
         guard SecRequirementCreateWithString(requirement as CFString, [], &req) == errSecSuccess,
               let req else { return false }
-        return SecStaticCodeCheckValidity(code, [], req) == errSecSuccess
+        return SecStaticCodeCheckValidity(code, .noNetworkAccess, req) == errSecSuccess
     }
 
     public static func sha256(ofFileAt path: String) -> String? {

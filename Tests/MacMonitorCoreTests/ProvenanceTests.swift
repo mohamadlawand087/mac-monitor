@@ -27,6 +27,10 @@ private func tempDir() throws -> String {
     return d
 }
 
+private func cleanup(_ dir: String) {
+    try? FileManager.default.removeItem(atPath: dir)
+}
+
 private func touch(_ path: String, _ contents: String = "x") throws {
     try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent,
                                             withIntermediateDirectories: true)
@@ -65,7 +69,9 @@ private let chromeDate = Date(timeIntervalSince1970: TimeInterval(0x6553f100))
 }
 
 @Test func quarantineURLsFromDB() throws {
-    let path = try tempDir() + "/q.db"
+    let pathRoot = try tempDir()
+    defer { cleanup(pathRoot) }
+    let path = pathRoot + "/q.db"
     let db = try SQLiteDB(path: path)
     try db.exec("""
         CREATE TABLE LSQuarantineEvent (LSQuarantineEventIdentifier TEXT PRIMARY KEY NOT NULL,
@@ -85,6 +91,7 @@ private let chromeDate = Date(timeIntervalSince1970: TimeInterval(0x6553f100))
 
 @Test func readsRealXattrFromTempFile() throws {
     let dir = try tempDir()
+    defer { cleanup(dir) }
     let file = dir + "/tool"
     try touch(file)
     let q = "0083;6553f100;Google Chrome;EV-2"
@@ -116,6 +123,7 @@ private let chromeDate = Date(timeIntervalSince1970: TimeInterval(0x6553f100))
 
 @Test func quarantineReadFromContainingBundle() throws {
     let dir = try tempDir()
+    defer { cleanup(dir) }
     let app = dir + "/Foo.app"
     let exe = app + "/Contents/MacOS/Foo"
     try touch(exe)
@@ -138,6 +146,7 @@ private let chromeDate = Date(timeIntervalSince1970: TimeInterval(0x6553f100))
 
 @Test func homebrewFormulaFromCellarPath() throws {
     let prefix = try tempDir()
+    defer { cleanup(prefix) }
     let bin = prefix + "/Cellar/jq/1.8/bin/jq"
     try touch(bin)
     try touch(prefix + "/Cellar/jq/1.8/INSTALL_RECEIPT.json", #"{"homebrew_version": "4", "time": 1700000000}"#)
@@ -153,6 +162,7 @@ private let chromeDate = Date(timeIntervalSince1970: TimeInterval(0x6553f100))
 
 @Test func homebrewFormulaWithoutReceiptUsesDirDate() throws {
     let prefix = try tempDir()
+    defer { cleanup(prefix) }
     try touch(prefix + "/Cellar/rg/14/bin/rg")
     let h = try #require(inspector(brew: [prefix]).capture(path: prefix + "/Cellar/rg/14/bin/rg", pid: nil, now: Date()).homebrew)
     #expect(h.name == "rg" && h.version == "14" && h.kind == "formula")
@@ -161,7 +171,9 @@ private let chromeDate = Date(timeIntervalSince1970: TimeInterval(0x6553f100))
 
 @Test func homebrewCaskAppMatchedByCaskroomName() throws {
     let prefix = try tempDir()
+    defer { cleanup(prefix) }
     let apps = try tempDir()
+    defer { cleanup(apps) }
     let exe = apps + "/Foo.app/Contents/MacOS/Foo"
     try touch(exe)
     try FileManager.default.createDirectory(atPath: prefix + "/Caskroom/foo/2.0", withIntermediateDirectories: true)
@@ -175,7 +187,10 @@ private let chromeDate = Date(timeIntervalSince1970: TimeInterval(0x6553f100))
 
 @Test func caskScanIsCachedForAnHour() throws {
     let prefix = try tempDir()
-    let apps = try tempDir() + "/Applications"
+    defer { cleanup(prefix) }
+    let appsRoot = try tempDir()
+    defer { cleanup(appsRoot) }
+    let apps = appsRoot + "/Applications"
     let exe = apps + "/Bar.app/Contents/MacOS/Bar"
     try touch(exe)
     let ins = inspector(brew: [prefix])
@@ -189,8 +204,11 @@ private let chromeDate = Date(timeIntervalSince1970: TimeInterval(0x6553f100))
 
 @Test func caskNameMatchOnlyInsideApplicationsFolder() throws {
     let prefix = try tempDir()
+    defer { cleanup(prefix) }
     try FileManager.default.createDirectory(atPath: prefix + "/Caskroom/discord/1.0/Discord.app", withIntermediateDirectories: true)
-    let lookalike = try tempDir() + "/Discord.app/Contents/MacOS/Discord"
+    let lookalikeRoot = try tempDir()
+    defer { cleanup(lookalikeRoot) }
+    let lookalike = lookalikeRoot + "/Discord.app/Contents/MacOS/Discord"
     try touch(lookalike)
     #expect(inspector(brew: [prefix]).capture(path: lookalike, pid: nil, now: Date()).homebrew == nil)
 }
@@ -309,6 +327,7 @@ private let chromeDate = Date(timeIntervalSince1970: TimeInterval(0x6553f100))
 
 @Test func onDemandUsesInjectedPkgutilAndBundleInfo() throws {
     let dir = try tempDir()
+    defer { cleanup(dir) }
     let app = dir + "/Foo.app"
     let exe = app + "/Contents/MacOS/Foo"
     try touch(exe)
@@ -325,15 +344,32 @@ private let chromeDate = Date(timeIntervalSince1970: TimeInterval(0x6553f100))
     #expect(d.packageReceipt?.id == "com.example.foo")
     #expect(d.bundleID == "com.example.foo")
     #expect(d.bundleVersion == "3.1")
-    #expect(d.notarized == false || d.notarized == nil)  // unsigned temp file is never notarized
+    #expect(d.notarized == nil)  // unsigned temp file: not confirmed locally
 }
 
 @Test func realOnDemandForSystemBinary() {
     let d = ProvenanceInspector(processes: LibprocProcessSource()).onDemand(path: "/bin/ls")
     _ = d.notarized       // nil or a value: both acceptable
     _ = d.packageReceipt  // usually nil on a sealed system volume
-    #expect(d.notarized != false)  // Apple platform binaries are not notarized: not applicable, so nil
+    #expect(d.notarized == nil)  // Apple platform binaries are never notarized: nil, not false
     #expect(d.bundleID == nil)
+}
+
+@Test func notarizedNeverFalse() throws {
+    let dir = try tempDir()
+    defer { cleanup(dir) }
+    let copy = dir + "/ls"
+    try FileManager.default.copyItem(atPath: "/bin/ls", toPath: copy)
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+    p.arguments = ["--force", "--sign", "-", copy]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    try p.run()
+    p.waitUntilExit()
+    #expect(p.terminationStatus == 0)
+    #expect(ProvenanceInspector.notarized(copy) == nil)
+    #expect(ProvenanceInspector(processes: LibprocProcessSource()).onDemand(path: copy).notarized == nil)
 }
 
 @Test func capturedProvenanceRoundTripsJSON() throws {
