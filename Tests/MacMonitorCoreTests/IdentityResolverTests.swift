@@ -51,8 +51,28 @@ import Testing
         let i = r.resolve(path: "/bin/sh", arguments: ["sh", "-c", "curl x | sh"])
         #expect(i.scriptPath == nil)
         #expect(i.kind == .script)
-        #expect(i.displayName.hasPrefix("sh -c curl x"))
-        #expect(i.key.hasPrefix("script:/bin/sh:inline:"))
+        #expect(i.displayName == "sh (inline command)")
+        #expect(i.key == "script:/bin/sh:inline")
+        #expect(i.category == .apple)
+    }
+
+    @Test func inlineCommandsOfTrustedInterpreterShareOneIdentity() {
+        let r = resolver { _ in SignatureInfo(category: .developerID, teamID: "T", signingIdentifier: "node") }
+        let a = r.resolve(path: "/usr/local/bin/node", arguments: ["node", "-e", "console.log(1)"])
+        let b = r.resolve(path: "/usr/local/bin/node", arguments: ["node", "-e", "console.log(2)"])
+        #expect(a.key == "script:/usr/local/bin/node:inline")
+        #expect(a.key == b.key)
+        #expect(a.displayName == "node (inline command)")
+        #expect(a.category == .developerID)
+    }
+
+    @Test func inlineCommandsOfUntrustedInterpreterStayPerCommand() {
+        let r = resolver { _ in SignatureInfo(category: .adHoc) }
+        let a = r.resolve(path: "/tmp/bash", arguments: ["bash", "-c", "id"])
+        let b = r.resolve(path: "/tmp/bash", arguments: ["bash", "-c", "whoami"])
+        #expect(a.key.hasPrefix("script:/tmp/bash:inline:"))
+        #expect(a.key != b.key)
+        #expect(a.displayName == "bash -c id")
     }
 
     @Test func missingBinaryYieldsPathOnlyIdentity() {
@@ -169,7 +189,7 @@ import Testing
         let r = resolver { _ in Self.sh }
         let i = r.resolve(path: "/usr/bin/python3", arguments: ["python3", "-cprint(1)"])
         #expect(i.scriptPath == nil)
-        #expect(i.key.hasPrefix("script:/usr/bin/python3:inline:"))
+        #expect(i.key == "script:/usr/bin/python3:inline")
         #expect(i.kind == .script)
     }
 
@@ -182,20 +202,20 @@ import Testing
     @Test func nodeEvalEquals() {
         let r = resolver { _ in Self.sh }
         let i = r.resolve(path: "/usr/local/bin/node", arguments: ["node", "--eval=1"])
-        #expect(i.key.hasPrefix("script:/usr/local/bin/node:inline:"))
+        #expect(i.key == "script:/usr/local/bin/node:inline")
     }
 
     @Test func nodePrint() {
         let r = resolver { _ in Self.sh }
         let i = r.resolve(path: "/usr/local/bin/node", arguments: ["node", "-p", "1"])
-        #expect(i.key.hasPrefix("script:/usr/local/bin/node:inline:"))
+        #expect(i.key == "script:/usr/local/bin/node:inline")
     }
 
     @Test func bashDashOThenC() {
         let r = resolver { _ in Self.sh }
         let i = r.resolve(path: "/bin/bash", arguments: ["bash", "-o", "pipefail", "-c", "cmd"])
         #expect(i.scriptPath == nil)
-        #expect(i.key.hasPrefix("script:/bin/bash:inline:"))
+        #expect(i.key == "script:/bin/bash:inline")
     }
 
     @Test func unrecognisedOptionsFailClosed() {
@@ -263,7 +283,7 @@ import Testing
     @Test func rcfileThenInlineIsInline() {
         let r = resolver { _ in Self.sh }
         let i = r.resolve(path: "/bin/bash", arguments: ["bash", "--rcfile", "/etc/bashrc", "-c", "id"])
-        #expect(i.key.hasPrefix("script:/bin/bash:inline:"))
+        #expect(i.key == "script:/bin/bash:inline")
         #expect(i.scriptPath == nil)
     }
 

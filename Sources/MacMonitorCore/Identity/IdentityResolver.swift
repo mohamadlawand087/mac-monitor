@@ -163,11 +163,22 @@ public struct IdentityResolver: Sendable {
             }
             switch invocation {
             case .inline(let command, let flag):
+                let category = floor(sig.category)
+                // A trusted interpreter's inline commands share one identity: keying each command
+                // separately would mint a new identity (and a row, and a provenance capture) for every
+                // `sh -c` a build tool or app spawns. Untrusted interpreters stay per command.
+                if category.isTrustedSigner {
+                    return Identity(
+                        key: "script:" + path + ":inline", kind: .script,
+                        displayName: "\(base) (inline command)",
+                        path: path, scriptPath: nil, category: category,
+                        teamID: sig.teamID, signer: sig.signerName, appBundlePath: bundle)
+                }
                 return Identity(
                     key: "script:" + path + ":inline:" + Self.sha256(command),
                     kind: .script,
                     displayName: "\(base) \(flag) \(command.prefix(60))",
-                    path: path, scriptPath: nil, category: floor(sig.category),
+                    path: path, scriptPath: nil, category: category,
                     teamID: sig.teamID, signer: sig.signerName, appBundlePath: bundle)
             case .module(let mod):
                 // Residual risk accepted: no cwd/PYTHONPATH available, so a shadowing module shares this key.

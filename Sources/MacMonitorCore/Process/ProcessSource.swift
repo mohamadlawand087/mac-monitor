@@ -36,14 +36,12 @@ public struct LibprocProcessSource: ProcessSource {
     }
 
     public func arguments(pid: Int32) -> [String]? {
-        var mib: [Int32] = [CTL_KERN, KERN_ARGMAX]
-        var argMax: Int32 = 0
-        var size = MemoryLayout<Int32>.size
-        guard sysctl(&mib, 2, &argMax, &size, nil, 0) == 0, argMax > 0 else { return nil }
-        var buffer = [UInt8](repeating: 0, count: Int(argMax))
-        var len = buffer.count
-        var mib2: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        guard sysctl(&mib2, 3, &buffer, &len, nil, 0) == 0, len > 0 else { return nil }
+        // Ask for this process's size first (a few KB) instead of allocating KERN_ARGMAX (1 MB) per call.
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var len = 0
+        guard sysctl(&mib, 3, nil, &len, nil, 0) == 0, len > 0 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: len)
+        guard sysctl(&mib, 3, &buffer, &len, nil, 0) == 0, len > 0 else { return nil }
         return ProcArgs.parse(Array(buffer.prefix(len)))?.arguments
     }
 

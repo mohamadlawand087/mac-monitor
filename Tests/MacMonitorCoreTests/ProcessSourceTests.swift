@@ -57,6 +57,17 @@ struct ProcessSourceTests {
         #expect(LibprocProcessSource().allPIDs().contains(p.processIdentifier))
     }
 
+    @Test func readsChildArgumentsExactly() throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        let long = String(repeating: "x", count: 20_000)
+        p.arguments = ["-c", "sleep 5", "arg one", long, ""]
+        try p.run()
+        defer { p.terminate() }
+        let args = try #require(LibprocProcessSource().arguments(pid: p.processIdentifier))
+        #expect(args == ["/bin/sh", "-c", "sleep 5", "arg one", long, ""])
+    }
+
     @Test func topPowerReturnsWithoutCrash() {
         let r = LibprocProcessSource().topPower()
         #expect(!r.isEmpty)
